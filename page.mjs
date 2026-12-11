@@ -1,18 +1,22 @@
-/** The page: one marker the arrow keys move, on the simple tier. */
+/** The page: a top-down skirmish map played by mouse, keys or one finger, on the simple tier. */
 export default {
   name: 'zugzug',
   package: 'zugzug',
-  title: 'Zugzug',
+  title: 'ZugZug',
   tier: 'simple',
   html: 'web/index.html',
   // The seed a page's world starts from: `SEED` in src/lib.rs, which the build holds this to.
   seed: 1,
-  shaders: 'shapes in fixture.wasm; the atlas is one white texel',
-  start: options => ({ paused: !!options.paused, stride: options.stride ?? 4 }),
-  keys: { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' },
+  shaders: 'shapes and text in fixture.wasm; the atlas is one white texel',
+  start: options => ({ paused: !!options.paused }),
+  keys: {
+    ArrowLeft: 'pan_left', KeyA: 'pan_left', ArrowRight: 'pan_right', KeyD: 'pan_right',
+    ArrowUp: 'pan_up', KeyW: 'pan_up', ArrowDown: 'pan_down', KeyS: 'pan_down',
+    KeyM: 'move', KeyG: 'harvest', KeyR: 'return', KeyX: 'stop',
+  },
   // Names a delivery still holds until the engine's owners of them change. Each list only falls.
   namesHeld: {
-    nightly: ['Args', 'Entity', 'Pose', 'Quat', 'Shape', 'Sprite', 'Vec3'],
-    stable: ['Args', 'Entity', 'Pose', 'Quat', 'Shape', 'Sprite', 'Vec3', 'WorldPose'],
+    nightly: ['Args', 'Entity', 'Pose', 'Quat', 'Shape', 'Sprite', 'Text', 'Vec3'],
+    stable: ['Args', 'Control', 'Controls', 'Empty', 'Entity', 'None', 'Players', 'Pose', 'Quat', 'Shape', 'Sprite', 'Terrain', 'Text', 'Vec3', 'WorldPose'],
   },
 };

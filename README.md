@@ -13,6 +13,26 @@ as WebAssembly in a browser, bit for bit.
 > Fan project. Not affiliated with or endorsed by Blizzard Entertainment. No original Warcraft
 > assets are used; all art is drawn from simple shapes.
 
+## Status: Vertical Slice 1
+
+A 32x24 skirmish map (Orcs bottom-left, Humans top-right, a river with a ford between them) with
+gold mines, forests that turn to stumps, and fog of war (shroud, dimmed explored tiles). Three
+workers per side harvest gold or lumber, carry 100 per trip to the nearest Town Hall, bank it, and
+loop. Units path with deterministic A*. The HUD shows gold, lumber and food. You play the Orcs; the
+Human side is in the match but idle until multiplayer lands.
+
+Next: building placement, unit training, combat, and a room-code relay for shared matches.
+
+## Controls
+
+| | Desktop | Phone (one finger) |
+|---|---|---|
+| Select | click a worker | tap a worker |
+| Box select | left-drag | drag on the map |
+| Smart command (move / harvest / return) | right-click, or click the ground with units selected | tap the ground with units selected |
+| Move / Harvest / Return / Stop | `M` / `G` / `R` / `X`, or the buttons | MOVE / HARVEST (then tap a tile), RETURN, STOP buttons |
+| Pan the camera | WASD or arrow keys | hold the `<` `^` `v` `>` buttons |
+
 ## Playing
 
 Prebuilt web builds run in desktop and mobile browsers; nothing needs to be installed.
@@ -22,7 +42,7 @@ Prebuilt web builds run in desktop and mobile browsers; nothing needs to be inst
 The engine lives in `expo/exact3`, a **private** repository. This repository holds only the game's
 own code and Exact 3's MIT-licensed game scaffold; it never contains engine source. To build from
 source you need local access to an `expo/exact3` checkout at the commit pinned in `Cargo.toml`
-(`[package.metadata.exact-game] engine`), plus its pinned Rust toolchain and Bun:
+(`[package.metadata.exact-game] engine`, currently `c497aaef4`), plus its pinned Rust toolchain and Bun:
 
 ```sh
 ./game engine --at ~/Source/exact3   # creates the gitignored `engine` link

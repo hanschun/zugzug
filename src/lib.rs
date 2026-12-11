@@ -1,15 +1,20 @@
-//! One marker, sent left and right by two actions, that tells its host when it
-//! comes to rest.
+//! ZugZug: a Warcraft (1994)-inspired real-time strategy game. `sim` is the match
+//! and its rules, fed only commands; `controls` turns each seat's mouse, touch and
+//! keys into those commands; `draw` shows the match.
 #![forbid(unsafe_code)]
 
-use exact_game_core::math::Pose;
+pub mod controls;
+pub mod draw;
+pub mod sim;
+
 use exact_game_core::*;
 use exact_game_web::{Renderer, WebGame};
+use sim::{Building, Fog, Order, PlayerId, Players, Terrain, Unit, ORDER_TOPIC};
 
 /// The game's identity, which a save carries and a load checks: change `logic` when
 /// a change to the rules makes an older save mean something else.
 pub const IDENTITY: Identity = Identity {
-    logic: 0x6a67_65d1_ec4b_eb3f,
+    logic: 0x7a75_677a_7567_0001,
     content: 0,
 };
 
@@ -17,47 +22,16 @@ pub const IDENTITY: Identity = Identity {
 pub const SEED: u64 = 1;
 
 /// What a host starts the game with.
-#[derive(Clone, Copy, Debug, PartialEq, Data)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Data)]
 pub struct Args {
     /// No tick runs while this is set.
     pub paused: bool,
-    /// How far one tick of an action sends the marker, in sixty-fourths of a unit.
-    /// The default is one glide, so the marker arrives in the tick that sends it.
-    pub stride: u8,
-}
-
-impl Default for Args {
-    fn default() -> Self {
-        Self {
-            paused: false,
-            stride: 4,
-        }
-    }
-}
-
-/// The marker: where it is and where it is going, in sixty-fourths of a unit from
-/// the centre.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
-pub struct Marker {
-    pub at: i32,
-    pub target: i32,
-}
-
-/// What the marker tells the host when it comes to rest, on the topic `arrived`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
-pub struct Arrived {
-    pub at: i32,
 }
 
 components! {
-    saved: [Marker],
+    saved: [Unit, Building],
+    resources: [Terrain, Fog, Players, controls::Controls],
 }
-
-/// The farthest the marker goes from the centre.
-pub const REACH: i32 = 160;
-
-/// How far the marker moves toward its target in one tick.
-pub const GLIDE: i32 = 4;
 
 pub struct TheGame;
 
@@ -74,56 +48,47 @@ impl Game for TheGame {
     }
 
     fn setup(world: &mut World, _: &Args) {
-        world.spawn((Marker { at: 0, target: 0 }, Transform(Pose::IDENTITY)));
+        sim::setup(world);
+        controls::setup(world);
     }
 
-    fn tick(world: &mut World, input: &Input, args: &Args) {
-        // A tap that is pressed and released within one tick is held for none of it.
-        let player = input.player(Player(0));
-        let moving = |action| i32::from(player.held(action) || player.pressed(action));
-        let direction = moving("right") - moving("left");
-        let mut markers = world.query::<&Marker>();
-        let found = markers
-            .iter()
-            .next()
-            .map(|(entity, marker)| (entity, *marker));
-        drop(markers);
-        let Some((entity, was)) = found else { return };
-        let stride = direction * i32::from(args.stride);
-        let target = (was.target + stride).clamp(-REACH, REACH);
-        let step = (target - was.at).clamp(-GLIDE, GLIDE);
-        let marker = Marker {
-            at: was.at + step,
-            target,
-        };
-        // A tick that changes nothing writes nothing.
-        if marker == was {
-            return;
+    fn tick(world: &mut World, input: &Input, _: &Args) {
+        let mut orders = Vec::new();
+        for seat in 0..PlayerId::COUNT as u8 {
+            let player = PlayerId(seat);
+            let commands = controls::read(world, input, player);
+            orders.extend(
+                commands
+                    .into_iter()
+                    .map(|command| Order { player, command }),
+            );
         }
-        *world.require_mut::<Marker>(entity) = marker;
-        if step != 0 {
-            world.require_mut::<Transform>(entity).0.translation.x = marker.at as f32 / 64.0;
-            if marker.at == marker.target {
-                world.emit("arrived", Arrived { at: marker.at });
-            }
+        orders.extend(
+            input
+                .messages()
+                .iter()
+                .filter(|m| m.topic == ORDER_TOPIC)
+                .filter_map(|m| m.value::<Order>().ok()),
+        );
+        for order in orders {
+            sim::command(world, order);
         }
+        sim::advance(world);
     }
 
-    fn present(read: &Read, present: &mut Present, _: &Settings) {
-        present.each::<Marker>(read, |_, _, out| {
-            out.look(exact_game_2d::Shape::circle(0.3, [64, 210, 180, 255]));
-        });
+    fn present(read: &Read, present: &mut Present, settings: &Settings) {
+        draw::present(read, present, settings);
     }
 
-    fn view(_: &Read, view: &mut ViewTick) {
-        view.camera(Camera::new(Pose::IDENTITY, Lens::orthographic(6.0)));
+    fn view(read: &Read, view: &mut ViewTick) {
+        draw::view(read, view);
     }
 }
 
 impl WebGame for TheGame {
     fn producers(renderer: &mut Renderer) {
         let atlas = exact_game_2d::Atlas::flat(1, 1, &[[255; 4]]);
-        renderer.add(exact_game_2d::Sprites::new(atlas).shapes());
+        renderer.add(exact_game_2d::Sprites::new(atlas).shapes().text());
     }
 
     fn identity() -> Identity {
@@ -134,18 +99,30 @@ impl WebGame for TheGame {
 #[cfg(target_arch = "wasm32")]
 exact_game_web::export!(TheGame);
 
-/// The window's keys, as the page binds them in `page.mjs`.
+/// The window's keys and buttons, as the page binds them in `page.mjs`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bindings() -> exact_game_native::Bindings {
     let mut bindings = exact_game_native::Bindings::new();
-    for (action, key) in [
-        ("left", "ArrowLeft"),
-        ("left", "KeyA"),
-        ("right", "ArrowRight"),
-        ("right", "KeyD"),
-    ] {
-        let bound = bindings.bind_action(Player(0), action, key);
-        bound.expect("the keys are distinct");
+    for (action, control) in KEYS.iter().chain(&[("order", "MouseRight")]) {
+        let bound = bindings.bind_action(Player(0), action, control);
+        bound.expect("the controls are distinct");
     }
     bindings
 }
+
+/// Each key and the action it presses: pan with WASD or the arrows; M, G, R and X
+/// for move, harvest, return and stop.
+pub const KEYS: [(&str, &str); 12] = [
+    ("pan_left", "ArrowLeft"),
+    ("pan_left", "KeyA"),
+    ("pan_right", "ArrowRight"),
+    ("pan_right", "KeyD"),
+    ("pan_up", "ArrowUp"),
+    ("pan_up", "KeyW"),
+    ("pan_down", "ArrowDown"),
+    ("pan_down", "KeyS"),
+    ("move", "KeyM"),
+    ("harvest", "KeyG"),
+    ("return", "KeyR"),
+    ("stop", "KeyX"),
+];

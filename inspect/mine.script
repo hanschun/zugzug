@@ -1,0 +1,8 @@
+2 pointer 540 220 down
+4 pointer 590 300 move
+6 pointer 610 380 move
+8 pointer 610 380 up
+20 key KeyG down
+21 key KeyG up
+24 pointer 434 70 down
+26 pointer 434 70 up

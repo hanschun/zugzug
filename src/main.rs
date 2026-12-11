@@ -5,8 +5,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
     use exact_game_native::{run, Options, Start};
-    use zugzug::{bindings, Args, TheGame, IDENTITY, SEED};
     use exact_game_web::WebGame;
+    use zugzug::{bindings, Args, TheGame, IDENTITY, SEED};
 
     let start = Start::new(IDENTITY, Args::default())
         .seed(SEED)
@@ -15,7 +15,7 @@ fn main() -> std::process::ExitCode {
         title: "Zugzug",
         start,
         bindings: Some(bindings()),
-        size: [640.0, 360.0],
+        size: [960.0, 600.0],
     })
 }
 

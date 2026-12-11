@@ -1,0 +1,7 @@
+{
+  "zugzug-nightly": {
+    "total": 183703,
+    "grow": [],
+    "tierAllowance": {"bytes": 20480, "for": "the RTS sim (tiles, fog, A*, commands, HUD text) over the 2D starter's 161476 B floor"}
+  }
+}
