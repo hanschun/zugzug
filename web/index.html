@@ -4,14 +4,80 @@
 <style>
 html,body{margin:0;height:100%;background:#1c150d;overflow:hidden;overscroll-behavior:none}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;outline:none}
-#status{position:fixed;left:8px;bottom:56px;margin:0;color:#f0e2be;font:12px system-ui;pointer-events:none}
+#status{position:fixed;left:8px;bottom:76px;margin:0;color:#f0e2be;font:12px system-ui;pointer-events:none}
+#lobby{position:fixed;right:6px;top:30px;display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;max-width:96vw;font:12px system-ui;color:#f0e2be}
+#lobby button,#lobby input{font:inherit;color:inherit;background:#4e3c26;border:1px solid #96702a;border-radius:4px;padding:5px 8px;min-height:30px}
+#lobby input{width:4.2em;text-transform:uppercase;background:#221a12}
+#lobby span{align-self:center;background:#221a12cc;padding:4px 6px;border-radius:4px}
 </style>
 <canvas tabindex="0" aria-label="ZugZug"></canvas><p id="status">Starting…</p>
+<div id="lobby"><span id="mode">SOLO</span><button id="host">Host room</button><input id="code" maxlength="4" placeholder="CODE" aria-label="Room code"><button id="join">Join</button><button id="share" hidden>Copy link</button><button id="solo" hidden>Solo</button></div>
 <script type="module">
 import { open } from './host.mjs';
-const status = document.querySelector('#status');
+const $ = s => document.querySelector(s), canvas = $('canvas'), status = $('#status');
+const params = new URLSearchParams(location.search);
+const relayUrl = params.get('relay') ?? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname || 'localhost'}:8787`;
 document.addEventListener('contextmenu', event => event.preventDefault());
-window.game = open(document.querySelector('canvas'), { onError: message => { status.textContent = message; } })
-  .then(game => { status.textContent = ''; return game; })
-  .catch(error => { status.textContent = String(error); throw error; });
+let game, ws, seat = 0, turns = Promise.resolve(), stamp = 0;
+const say = text => { status.textContent = text; };
+// Right-click is the order button: pressed before the host sees the pointer go down.
+window.addEventListener('pointerdown', e => { if (e.button === 2) game?.press('order'); }, { capture: true });
+window.addEventListener('pointerup', e => { if (e.button === 2) game?.release('order'); }, { capture: true });
+
+async function start(options) {
+  const was = game; game = null; await was?.close();
+  const opened = await open(canvas, { ...options, onError: say, onMessage: (topic, value) => {
+    if (topic === 'zz.order') ws?.send(JSON.stringify({ t: 'input', command: value.command }));
+    if (topic === 'zz.hash') ws?.send(JSON.stringify({ t: 'hash_check', tick: value.tick, hash: value.hash }));
+  } });
+  if (options.online) await opened.clock('held');
+  game = opened; say(''); canvas.focus(); return opened;
+}
+
+/** One relayed turn: every seat's orders in the relay's order, then its ticks. */
+function play(turn, g) {
+  turns = turns.then(async () => {
+    if (g !== game || turn.n < stamp) return;
+    for (const o of turn.orders) await g.send('zz.order', { player: { 0: o.seat }, command: o.command });
+    await g.advance(turn.ticks); stamp = turn.n + 1;
+  }).catch(e => say(String(e)));
+}
+
+function lobby(room) {
+  const online = !!room;
+  $('#mode').textContent = online ? `ROOM ${room} · P${seat + 1}` : 'SOLO';
+  $('#share').hidden = $('#solo').hidden = !online;
+  const url = new URL(location.href); online ? url.searchParams.set('room', room) : url.searchParams.delete('room');
+  history.replaceState(null, '', url);
+}
+
+function connect(first) {
+  ws?.close(); ws = new WebSocket(relayUrl);
+  ws.onopen = () => ws.send(JSON.stringify(first));
+  ws.onerror = () => { say(`relay unreachable at ${relayUrl}; playing solo`); };
+  ws.onclose = () => { if (game && $('#mode').textContent !== 'SOLO') say('relay lost; reopen the link to reconnect'); };
+  ws.onmessage = async e => {
+    const msg = JSON.parse(e.data);
+    if (msg.t === 'welcome') {
+      seat = msg.seat; sessionStorage.setItem(`zz.${msg.room}`, msg.token); lobby(msg.room);
+      stamp = 0; turns = Promise.resolve();
+      const g = await start({ seat, online: true });
+      say(msg.turns.length ? `catching up ${msg.turns.length} turns…` : `room ${msg.room}: share the link`);
+      for (const t of msg.turns) play(t, g);
+      turns.then(() => g === game && say(''));
+    } else if (msg.t === 'turn') play(msg, game);
+    else if (msg.t === 'roster') $('#mode').textContent = `ROOM ${new URL(location.href).searchParams.get('room')} · P${seat + 1} · ${msg.seats.filter(Boolean).length}/${msg.seats.length}`;
+    else if (msg.t === 'desync') say(`desync at tick ${msg.tick}`);
+    else if (msg.t === 'error') say(`relay: ${msg.reason}`);
+  };
+}
+
+$('#host').onclick = () => connect({ t: 'host', slots: 2 });
+$('#join').onclick = () => { const room = $('#code').value.trim().toUpperCase(); if (room) connect({ t: 'join', room, token: sessionStorage.getItem(`zz.${room}`) }); };
+$('#share').onclick = () => navigator.clipboard?.writeText(location.href).then(() => say('link copied'), () => say(location.href));
+$('#solo').onclick = () => { ws?.close(); ws = null; seat = 0; lobby(null); start({}); };
+
+const room = params.get('room')?.toUpperCase();
+window.game = start({}).catch(error => { say(String(error)); throw error; });
+if (room) connect({ t: 'join', room, token: sessionStorage.getItem(`zz.${room}`) });
 </script></html>

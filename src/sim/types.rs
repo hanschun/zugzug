@@ -1,6 +1,6 @@
 //! The match's vocabulary: players, the map's tiles, units, buildings and the
 //! commands every input becomes.
-use exact_game_core::Data;
+use exact_game_core::{Data, Entity};
 
 /// A seat in the match. Seats `0..=3`; seat 0 is the Orcs, seat 1 the Humans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Data)]
@@ -125,51 +125,152 @@ pub enum UnitKind {
     /// A Peon for the Orcs, a Peasant for the Humans.
     #[default]
     Worker,
+    /// A Grunt or a Footman.
+    Melee,
+    /// A Spearman or an Archer.
+    Ranged,
+}
+
+/// A unit kind's numbers: hit points, damage a blow, reach in tiles, ticks between
+/// blows, sixty-fourths of a tile a tick (straight, diagonal), sight in tiles, cost
+/// in gold and lumber, and ticks to train.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitStats {
+    pub hp: u16,
+    pub damage: u16,
+    pub range: i32,
+    pub cooldown: u16,
+    pub speed: (i32, i32),
+    pub sight: i32,
+    pub cost: (u32, u32),
+    pub train: u16,
+}
+
+impl UnitKind {
+    pub const fn stats(self) -> UnitStats {
+        match self {
+            UnitKind::Worker => UnitStats {
+                hp: 30,
+                damage: 3,
+                range: 1,
+                cooldown: 60,
+                speed: (3, 2),
+                sight: 4,
+                cost: (400, 0),
+                train: 240,
+            },
+            UnitKind::Melee => UnitStats {
+                hp: 60,
+                damage: 9,
+                range: 1,
+                cooldown: 48,
+                speed: (4, 3),
+                sight: 4,
+                cost: (600, 0),
+                train: 300,
+            },
+            UnitKind::Ranged => UnitStats {
+                hp: 40,
+                damage: 6,
+                range: 4,
+                cooldown: 60,
+                speed: (3, 2),
+                sight: 5,
+                cost: (500, 50),
+                train: 300,
+            },
+        }
+    }
+
+    pub fn sight(self) -> i32 {
+        self.stats().sight
+    }
+
+    pub fn hp(self) -> u16 {
+        self.stats().hp
+    }
+
+    pub fn fights(self) -> bool {
+        self != UnitKind::Worker
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Data)]
 pub enum BuildingKind {
     #[default]
     TownHall,
+    Farm,
+    Barracks,
+    LumberMill,
 }
 
 impl BuildingKind {
     pub fn size(self) -> i16 {
         match self {
-            BuildingKind::TownHall => 3,
+            BuildingKind::TownHall | BuildingKind::Barracks => 3,
+            BuildingKind::Farm | BuildingKind::LumberMill => 2,
         }
     }
 
     pub fn sight(self) -> i32 {
         match self {
             BuildingKind::TownHall => 5,
+            _ => 3,
         }
     }
 
+    /// Food this building adds once built.
     pub fn food(self) -> u32 {
         match self {
-            BuildingKind::TownHall => 5,
+            BuildingKind::TownHall | BuildingKind::Farm => 4,
+            _ => 0,
         }
     }
 
     pub fn hp(self) -> u16 {
         match self {
             BuildingKind::TownHall => 1200,
-        }
-    }
-}
-
-impl UnitKind {
-    pub fn sight(self) -> i32 {
-        match self {
-            UnitKind::Worker => 4,
+            BuildingKind::Farm => 400,
+            BuildingKind::Barracks => 800,
+            BuildingKind::LumberMill => 600,
         }
     }
 
-    pub fn hp(self) -> u16 {
+    /// Gold and lumber to lay its foundation.
+    pub fn cost(self) -> (u32, u32) {
         match self {
-            UnitKind::Worker => 30,
+            BuildingKind::TownHall => (1200, 800),
+            BuildingKind::Farm => (500, 250),
+            BuildingKind::Barracks => (700, 450),
+            BuildingKind::LumberMill => (600, 450),
         }
+    }
+
+    /// Ticks of one worker's labour to finish it.
+    pub fn build_ticks(self) -> u16 {
+        match self {
+            BuildingKind::TownHall => 900,
+            BuildingKind::Farm => 360,
+            BuildingKind::Barracks => 540,
+            BuildingKind::LumberMill => 420,
+        }
+    }
+
+    /// Whether a worker may bank this cargo here.
+    pub fn takes(self, cargo: Cargo) -> bool {
+        match self {
+            BuildingKind::TownHall => cargo != Cargo::Empty,
+            BuildingKind::LumberMill => cargo == Cargo::Lumber,
+            _ => false,
+        }
+    }
+
+    pub fn trains(self, unit: UnitKind) -> bool {
+        matches!(
+            (self, unit),
+            (BuildingKind::TownHall, UnitKind::Worker)
+                | (BuildingKind::Barracks, UnitKind::Melee | UnitKind::Ranged)
+        )
     }
 }
 
@@ -203,10 +304,34 @@ pub enum Task {
     Harvest {
         target: TilePos,
     },
-    /// Carry the cargo to the nearest hall, then harvest `resume` again if set.
+    /// Carry the cargo to the nearest drop-off, then harvest `resume` again if set.
     Return {
         resume: Option<TilePos>,
     },
+    /// Walk to the goal, fighting any enemy seen on the way.
+    AttackMove {
+        goal: TilePos,
+    },
+    /// Fight a unit or building until it falls, then attack-move to `then` if set.
+    Attack {
+        target: Entity,
+        then: Option<TilePos>,
+    },
+    /// Work on a foundation until it stands.
+    Build {
+        site: Entity,
+    },
+}
+
+/// How the match stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Data)]
+pub enum Outcome {
+    #[default]
+    InProgress,
+    Winner {
+        player: PlayerId,
+    },
+    Draw,
 }
 
 /// A player's instruction. Mouse, touch, hotkeys and a network relay all produce
@@ -214,10 +339,11 @@ pub enum Task {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
 pub enum Command {
     /// Select the player's units inside the box (corners in sixty-fourths of a
-    /// tile); a box of one point selects the unit under it, an empty one clears.
+    /// tile); a box of one point selects the unit (else the own building) under
+    /// it, an empty one clears.
     Select {
-        from: [i32; 2],
-        to: [i32; 2],
+        start: [i32; 2],
+        end: [i32; 2],
     },
     MoveTo {
         tile: TilePos,
@@ -227,8 +353,21 @@ pub enum Command {
     },
     ReturnCargo,
     Stop,
-    /// What a right-click or a tap means at the tile: harvest a resource, return
-    /// cargo at an own hall, or move.
+    /// Attack the enemy on the tile, or attack-move there when none stands on it.
+    Attack {
+        tile: TilePos,
+    },
+    /// Selected workers lay a foundation with its top-left tile at `tile`.
+    Build {
+        kind: BuildingKind,
+        tile: TilePos,
+    },
+    /// The seat's selected building starts training a unit.
+    Train {
+        unit: UnitKind,
+    },
+    /// What a right-click or a tap means at the tile: attack an enemy, help build
+    /// an own foundation, harvest a resource, return cargo at a drop-off, or move.
     Smart {
         tile: TilePos,
     },

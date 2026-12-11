@@ -33,8 +33,8 @@ pub const MAP: [&str; MAP_HEIGHT as usize] = [
     "TTTTTTTTTTTTTTT~~TTTTTTTTTTTTTTT",
 ];
 
-pub const STARTING_GOLD: u32 = 400;
-pub const STARTING_LUMBER: u32 = 200;
+pub const STARTING_GOLD: u32 = 2000;
+pub const STARTING_LUMBER: u32 = 1200;
 
 fn tile(c: char) -> Tile {
     match c {
@@ -94,12 +94,16 @@ pub fn setup(world: &mut World) {
             gold: STARTING_GOLD,
             lumber: STARTING_LUMBER,
         };
+        players.outcome = Outcome::InProgress;
         let kind = BuildingKind::TownHall;
         world.spawn((Building {
             owner: player,
             kind,
             origin,
             hp: kind.hp(),
+            progress: kind.build_ticks(),
+            training: None,
+            selected: false,
         },));
         let size = kind.size();
         for dy in 0..3 {

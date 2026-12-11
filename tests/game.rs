@@ -2,14 +2,17 @@
 //! events, the pathfinder on its own, a save loaded back, and the drive
 //! `game prove` runs natively and as wasm32 (`examples/drive.rs`).
 use exact_game_core::{data, Player, PointerPhase, Read};
+use exact_game_scenario::JournalRange;
 use exact_game_scenario::{
     Condition, ConditionValue, Expect, Pin, PlayerStart, Scenario, Start, Step, ViewStart,
 };
+use zugzug::controls::Controls;
 use zugzug::controls::ACTIONS;
 use zugzug::sim::path::{Goal, Grid};
 use zugzug::sim::{
-    Cargo, Command, FogState, Order, PlayerId, Players, Rect, Terrain, Tile, TileKind, TilePos,
-    Unit, MAP, ORDER_TOPIC,
+    Building, BuildingKind, Cargo, Command, FogState, Order, Outcome, PlayerId, Players, Rect,
+    Task, Terrain, Tile, TileKind, TilePos, Unit, UnitKind, MAP, ORDER_TOPIC, STARTING_GOLD,
+    STARTING_LUMBER,
 };
 use zugzug::{Args, TheGame, IDENTITY, SEED};
 
@@ -22,10 +25,12 @@ fn start() -> Start {
 }
 
 fn order(command: Command) -> Step {
-    let payload = data::encode(&Order {
-        player: SEAT,
-        command,
-    });
+    order_as(SEAT, command)
+}
+
+/// An order as the relay delivers it, from any seat.
+fn order_as(player: PlayerId, command: Command) -> Step {
+    let payload = data::encode(&Order { player, command });
     Step::message(Player(0), ORDER_TOPIC, payload)
 }
 
@@ -36,8 +41,8 @@ fn centre(x: i16, y: i16) -> [i32; 2] {
 
 fn select_all() -> Step {
     order(Command::Select {
-        from: centre(0, 12),
-        to: centre(10, 22),
+        start: centre(0, 12),
+        end: centre(10, 22),
     })
 }
 
@@ -96,8 +101,8 @@ fn three_selected(read: &Read) -> ConditionValue {
 #[test]
 fn a_click_selects_one_worker_and_a_box_selects_all_three() {
     let pick = order(Command::Select {
-        from: centre(7, 18),
-        to: centre(7, 18),
+        start: centre(7, 18),
+        end: centre(7, 18),
     });
     Scenario::new("selection", start())
         .step(pick)
@@ -107,8 +112,8 @@ fn a_click_selects_one_worker_and_a_box_selects_all_three() {
         .step(Step::advance(1))
         .expect(Expect::world(condition("three selected", three_selected)))
         .step(order(Command::Select {
-            from: centre(20, 2),
-            to: centre(20, 2),
+            start: centre(20, 2),
+            end: centre(20, 2),
         }))
         .step(Step::advance(1))
         .expect(Expect::world(condition(
@@ -213,7 +218,7 @@ fn a_path_across_the_real_map_uses_the_ford() {
 
 fn gold_trips(read: &Read) -> ConditionValue {
     let gold = seat(read).gold;
-    ConditionValue::new(gold >= 600, format!("{gold} gold"))
+    ConditionValue::new(gold >= STARTING_GOLD + 200, format!("{gold} gold"))
 }
 
 fn mine_left(read: &Read) -> u32 {
@@ -277,12 +282,12 @@ fn gold_is_banked_only_at_the_hall() {
         ))
         .expect(Expect::world(condition("nothing banked yet", |read| {
             let gold = seat(read).gold;
-            ConditionValue::new(gold == 400, format!("{gold} gold"))
+            ConditionValue::new(gold == STARTING_GOLD, format!("{gold} gold"))
         })))
         .step(Step::wait(
             condition("the first deposit", |read| {
                 let gold = seat(read).gold;
-                ConditionValue::new(gold == 500, format!("{gold} gold"))
+                ConditionValue::new(gold == STARTING_GOLD + 100, format!("{gold} gold"))
             }),
             600,
         ))
@@ -301,7 +306,7 @@ pub fn lumber_loop() -> Scenario {
             condition("the tree is cut and its lumber banked", |read| {
                 let (lumber, kind) = (seat(read).lumber, tile(read, 10, 18).kind);
                 ConditionValue::new(
-                    lumber >= 400 && kind == TileKind::Grass,
+                    lumber >= STARTING_LUMBER + 200 && kind == TileKind::Grass,
                     format!("{lumber} lumber, tile is {kind:?}"),
                 )
             }),
@@ -315,10 +320,11 @@ fn workers_cut_lumber_and_the_tree_becomes_grass() {
 }
 
 fn arrived(read: &Read) -> ConditionValue {
-    let at = TilePos::new(9, 10);
-    let all = mine(read)
-        .iter()
-        .all(|u| u.tile() == at && u.at == at.centre());
+    let at = Rect::tile(TilePos::new(9, 10));
+    let all = mine(read).iter().all(|u| {
+        let (dx, dy) = at.gap(u.tile());
+        u.task == Task::Idle && dx.max(dy) <= 1 && u.at == u.step.centre()
+    });
     ConditionValue::new(all, "still walking")
 }
 
@@ -402,26 +408,477 @@ fn seeded_moved_pin_is_refused() {
 /// What `game prove` runs: fixed steps and pins, since a drive that runs on another
 /// architecture cannot wait on a condition.
 pub fn drive() -> Scenario {
-    Scenario::new("a gold run, a lumber run and a scouting walk", start())
+    Scenario::new("gold, lumber, a scouting walk, a farm and a raid", start())
         .step(select_all())
         .step(order(Command::Harvest {
             tile: TilePos::new(4, 13),
         }))
         .step(Step::advance(700))
-        .expect(pin(0x6133_74ad_cf84_0caa, 0))
+        .expect(pin(0x3dde_8e91_da11_1f20, 0))
         .step(order(Command::Harvest {
             tile: TilePos::new(10, 18),
         }))
         .step(Step::advance(900))
-        .expect(pin(0x9f8e_ce0c_9620_ca27, 0))
+        .expect(pin(0x1d40_6d2e_4c2a_88f5, 0))
         .step(order(Command::MoveTo {
             tile: TilePos::new(9, 10),
         }))
         .step(Step::advance(500))
-        .expect(pin(0xa547_73f3_d066_0549, 0))
+        .expect(pin(0xee3c_f930_d3d1_b7c4, 0))
+        .step(order(Command::Build {
+            kind: BuildingKind::Farm,
+            tile: TilePos::new(8, 12),
+        }))
+        .step(Step::advance(500))
+        .expect(pin(0x84f4_f201_801e_42f7, 0))
+        .step(order_as(
+            PlayerId(1),
+            Command::Select {
+                start: centre(27, 3),
+                end: centre(29, 7),
+            },
+        ))
+        .step(order_as(
+            PlayerId(1),
+            Command::Attack {
+                tile: TilePos::new(9, 12),
+            },
+        ))
+        .step(Step::advance(900))
+        .expect(pin(0x4a5f_3d0c_9d70_03d4, 0))
 }
 
 #[test]
 fn the_drive_plays_to_its_pins() {
     drive().run::<TheGame>().assert();
+}
+
+fn units_of(read: &Read, player: PlayerId, kind: UnitKind) -> Vec<Unit> {
+    read.query::<&Unit>()
+        .iter()
+        .map(|(_, u)| *u)
+        .filter(|u| u.owner == player && u.kind == kind)
+        .collect()
+}
+
+fn building(read: &Read, kind: BuildingKind) -> Option<Building> {
+    read.query::<&Building>()
+        .iter()
+        .map(|(_, b)| *b)
+        .find(|b| b.owner == SEAT && b.kind == kind)
+}
+
+fn built(read: &Read, kind: BuildingKind) -> ConditionValue {
+    let b = building(read, kind);
+    ConditionValue::new(b.is_some_and(|b| b.built()), format!("{b:?}"))
+}
+fn farm_built(read: &Read) -> ConditionValue {
+    built(read, BuildingKind::Farm)
+}
+fn barracks_built(read: &Read) -> ConditionValue {
+    built(read, BuildingKind::Barracks)
+}
+fn mill_built(read: &Read) -> ConditionValue {
+    built(read, BuildingKind::LumberMill)
+}
+
+fn food(read: &Read) -> (u32, u32) {
+    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
+    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    zugzug::sim::food(&units, &buildings, SEAT)
+}
+
+fn pick(x: i16, y: i16) -> Step {
+    order(Command::Select {
+        start: centre(x, y),
+        end: centre(x, y),
+    })
+}
+
+/// A worker lays a farm, raises it, and the farm feeds four more.
+#[test]
+fn a_worker_builds_a_farm_and_food_rises() {
+    Scenario::new("build a farm", start())
+        .step(pick(7, 18))
+        .step(order(Command::Build {
+            kind: BuildingKind::Farm,
+            tile: TilePos::new(8, 14),
+        }))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition("the farm is paid for", |read| {
+            let s = seat(read);
+            let paid = s.gold == STARTING_GOLD - 500 && s.lumber == STARTING_LUMBER - 250;
+            ConditionValue::new(paid, format!("{} gold {} lumber", s.gold, s.lumber))
+        })))
+        .expect(Expect::world(condition("not yet standing", |read| {
+            let (_, cap) = food(read);
+            ConditionValue::new(cap == 4, format!("cap {cap}"))
+        })))
+        .step(Step::wait(
+            Condition::new("the farm stands", farm_built),
+            900,
+        ))
+        .expect(Expect::world(condition("food cap is eight", |read| {
+            let (used, cap) = food(read);
+            ConditionValue::new(cap == 8 && used == 3, format!("{used}/{cap}"))
+        })))
+        .expect(Expect::world(condition("at full hit points", |read| {
+            let b = building(read, BuildingKind::Farm).unwrap();
+            ConditionValue::new(b.hp == b.kind.hp(), format!("{} hp", b.hp))
+        })))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// The check is seen to fail: a foundation on the river is refused and costs nothing.
+#[test]
+fn seeded_a_farm_on_water_is_refused() {
+    Scenario::new("farm in the river", start())
+        .step(pick(7, 18))
+        .step(order(Command::Build {
+            kind: BuildingKind::Farm,
+            tile: TilePos::new(15, 17),
+        }))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition(
+            "nothing laid, nothing paid",
+            |read| {
+                let none = building(read, BuildingKind::Farm).is_none();
+                ConditionValue::new(
+                    none && seat(read).gold == STARTING_GOLD,
+                    "a farm stands in water",
+                )
+            },
+        )))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// A barracks trains a grunt; the hall trains a peon; at full food the hall refuses.
+#[test]
+fn halls_and_barracks_train_until_food_runs_out() {
+    Scenario::new("train to the food cap", start())
+        .step(pick(7, 18))
+        .step(order(Command::Build {
+            kind: BuildingKind::Barracks,
+            tile: TilePos::new(8, 13),
+        }))
+        .step(Step::wait(
+            Condition::new("the barracks stands", barracks_built),
+            1200,
+        ))
+        .step(pick(9, 14))
+        .step(order(Command::Train {
+            unit: UnitKind::Ranged,
+        }))
+        .expect(Expect::world(condition(
+            "no archers before a mill",
+            |read| {
+                let b = building(read, BuildingKind::Barracks).unwrap();
+                ConditionValue::new(b.training.is_none(), format!("{:?}", b.training))
+            },
+        )))
+        .step(order(Command::Train {
+            unit: UnitKind::Melee,
+        }))
+        .step(Step::wait(
+            condition("a grunt", |read| {
+                let n = units_of(read, SEAT, UnitKind::Melee).len();
+                ConditionValue::new(n == 1, format!("{n} grunts"))
+            }),
+            400,
+        ))
+        .expect(Expect::world(condition("food is full", |read| {
+            let (used, cap) = food(read);
+            ConditionValue::new(used == 4 && cap == 4, format!("{used}/{cap}"))
+        })))
+        .step(pick(5, 18))
+        .step(order(Command::Train {
+            unit: UnitKind::Worker,
+        }))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition("the hall refuses", |read| {
+            let hall = building(read, BuildingKind::TownHall).unwrap();
+            let gold = seat(read).gold;
+            ConditionValue::new(
+                hall.training.is_none() && gold == STARTING_GOLD - 700 - 600,
+                format!("{:?}, {gold} gold", hall.training),
+            )
+        })))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// A lumber mill takes lumber, and with it a barracks trains ranged units that
+/// shoot from range at an enemy who walks into sight.
+#[test]
+fn a_mill_takes_lumber_and_unlocks_archers_who_shoot_from_range() {
+    Scenario::new("mill, spearman, shot", start())
+        .step(pick(7, 17))
+        .step(order(Command::Build {
+            kind: BuildingKind::LumberMill,
+            tile: TilePos::new(8, 17),
+        }))
+        .step(pick(7, 19))
+        .step(order(Command::Build {
+            kind: BuildingKind::Barracks,
+            tile: TilePos::new(8, 13),
+        }))
+        .step(Step::wait(
+            Condition::new("the barracks stands", barracks_built),
+            1200,
+        ))
+        .expect(Expect::world(Condition::new("the mill stands", mill_built)))
+        .step(select_all())
+        .step(order(Command::Harvest {
+            tile: TilePos::new(10, 17),
+        }))
+        .step(Step::wait(
+            condition("lumber banked at the mill", |read| {
+                let lumber = seat(read).lumber;
+                let want = STARTING_LUMBER - 450 - 450 + 100;
+                ConditionValue::new(lumber >= want, format!("{lumber} lumber"))
+            }),
+            600,
+        ))
+        .step(pick(9, 14))
+        .step(order(Command::Train {
+            unit: UnitKind::Ranged,
+        }))
+        .step(Step::wait(
+            condition("a spearman", |read| {
+                let n = units_of(read, SEAT, UnitKind::Ranged).len();
+                ConditionValue::new(n == 1, format!("{n} spearmen"))
+            }),
+            400,
+        ))
+        .step(order_as(
+            PlayerId(1),
+            Command::Select {
+                start: centre(28, 4),
+                end: centre(28, 4),
+            },
+        ))
+        .step(order_as(
+            PlayerId(1),
+            Command::MoveTo {
+                tile: TilePos::new(11, 10),
+            },
+        ))
+        .step(Step::wait(
+            condition("a shot from range", |read| {
+                let shots: Vec<Unit> = units_of(read, SEAT, UnitKind::Ranged)
+                    .into_iter()
+                    .filter(|u| u.shot > 0)
+                    .collect();
+                let far = shots.iter().any(|u| {
+                    let (dx, dy) = Rect::tile(u.tile()).gap(TilePos::containing(u.aim));
+                    dx.max(dy) > 1
+                });
+                ConditionValue::new(far, format!("{} shooting", shots.len()))
+            }),
+            900,
+        ))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// Seat 1 walks a peasant over; seat 0's peons attack it until it falls, and
+/// a grunt left idle near it would have done the same.
+#[test]
+fn workers_ordered_to_attack_kill_an_enemy_from_another_seat() {
+    Scenario::new("two seats, one fight", start())
+        .step(order_as(
+            PlayerId(1),
+            Command::Select {
+                start: centre(28, 5),
+                end: centre(28, 5),
+            },
+        ))
+        .step(order_as(
+            PlayerId(1),
+            Command::MoveTo {
+                tile: TilePos::new(9, 16),
+            },
+        ))
+        .step(Step::wait(
+            condition("the peasant arrives", |read| {
+                let at = units_of(read, PlayerId(1), UnitKind::Worker)
+                    .iter()
+                    .any(|u| u.tile() == TilePos::new(9, 16));
+                ConditionValue::new(at, "walking")
+            }),
+            1500,
+        ))
+        .step(select_all())
+        .step(order(Command::Attack {
+            tile: TilePos::new(9, 16),
+        }))
+        .step(Step::wait(
+            condition("the peasant falls", |read| {
+                let n = units_of(read, PlayerId(1), UnitKind::Worker).len();
+                ConditionValue::new(n == 2, format!("{n} peasants"))
+            }),
+            600,
+        ))
+        .step(Step::advance(2))
+        .expect(Expect::world(condition(
+            "the peons are unhurt and idle",
+            |read| {
+                let ok = mine(read)
+                    .iter()
+                    .all(|u| u.hp == u.kind.hp() && u.task == Task::Idle);
+                ConditionValue::new(ok, "hurt or busy")
+            },
+        )))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// Three workers sent to one tile end on three tiles.
+#[test]
+fn units_sent_to_one_tile_spread_out() {
+    Scenario::new("separation", start())
+        .step(select_all())
+        .step(order(Command::MoveTo {
+            tile: TilePos::new(9, 10),
+        }))
+        .step(Step::wait(Condition::new("at the goal", arrived), 800))
+        .expect(Expect::world(condition("three tiles", |read| {
+            let mut tiles: Vec<TilePos> = mine(read).iter().map(|u| u.step).collect();
+            tiles.sort();
+            tiles.dedup();
+            ConditionValue::new(tiles.len() == 3, format!("{tiles:?}"))
+        })))
+        .run::<TheGame>()
+        .assert();
+}
+
+fn outcome(read: &Read) -> Outcome {
+    read.resource::<Players>().outcome
+}
+
+/// The peons raze the human hall; with no building left the Humans lose.
+#[test]
+fn razing_the_last_enemy_building_wins_the_match() {
+    Scenario::new("victory", start())
+        .expect(Expect::world(condition("in progress", |read| {
+            let o = outcome(read);
+            ConditionValue::new(o == Outcome::InProgress, format!("{o:?}"))
+        })))
+        .step(select_all())
+        .step(order(Command::Attack {
+            tile: TilePos::new(27, 5),
+        }))
+        .step(Step::wait(
+            condition("orcs win", |read| {
+                let o = outcome(read);
+                ConditionValue::new(o == Outcome::Winner { player: SEAT }, format!("{o:?}"))
+            }),
+            12000,
+        ))
+        .expect(Expect::world(condition("the hall is gone", |read| {
+            let left = read
+                .query::<&Building>()
+                .iter()
+                .filter(|(_, b)| b.owner != SEAT)
+                .count();
+            ConditionValue::new(left == 0, format!("{left} human buildings"))
+        })))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// The check is seen to fail: the match is not won while the enemy still stands.
+#[test]
+fn seeded_no_victory_while_the_hall_stands() {
+    let report = Scenario::new("too soon to win", start())
+        .step(select_all())
+        .step(order(Command::Attack {
+            tile: TilePos::new(27, 5),
+        }))
+        .step(Step::wait(
+            condition("orcs win", |read| {
+                let o = outcome(read);
+                ConditionValue::new(o != Outcome::InProgress, format!("{o:?}"))
+            }),
+            1500,
+        ))
+        .run::<TheGame>();
+    assert!(!report.passed(), "won before the hall fell");
+}
+
+fn start_as(args: Args) -> Start {
+    Start::new(&args, SEED, IDENTITY)
+        .player(PlayerStart::new(Player(0), &ACTIONS))
+        .view(ViewStart::new(0, 640.0, 360.0, 1.0))
+}
+
+/// A machine seated at seat 1 views from the Human hall and its taps select Humans.
+#[test]
+fn a_machine_seated_at_seat_one_plays_the_humans() {
+    let args = Args {
+        seat: 1,
+        ..Args::default()
+    };
+    Scenario::new("seat one", start_as(args))
+        .expect(Expect::world(condition(
+            "local is seat one over its hall",
+            |read| {
+                let c = *read.resource::<Controls>();
+                let ok = c.local == PlayerId(1) && c.seats[1].camera == [1696, 352];
+                ConditionValue::new(ok, format!("{:?} {:?}", c.local, c.seats[1].camera))
+            },
+        )))
+        .step(select_all())
+        .step(order_as(
+            PlayerId(1),
+            Command::Select {
+                start: centre(28, 3),
+                end: centre(30, 7),
+            },
+        ))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition(
+            "both seats selected their own",
+            |read| {
+                let humans = units_of(read, PlayerId(1), UnitKind::Worker)
+                    .iter()
+                    .filter(|u| u.selected)
+                    .count();
+                ConditionValue::new(
+                    humans == 3 && selected(read) == 3,
+                    format!("{humans} humans"),
+                )
+            },
+        )))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// Online, a tap leaves as a `zz.order` for the relay and changes nothing until
+/// the relay's order comes back.
+#[test]
+fn online_input_leaves_as_an_order_and_waits_for_the_relay() {
+    let args = Args {
+        online: true,
+        ..Args::default()
+    };
+    Scenario::new("online", start_as(args))
+        .step(press(PointerPhase::Down, [372.0, 154.0]))
+        .step(press(PointerPhase::Up, [372.0, 154.0]))
+        .step(Step::advance(1))
+        .expect(Expect::message(ORDER_TOPIC, 1, JournalRange::SinceTicks(4)))
+        .expect(Expect::world(condition(
+            "not applied locally",
+            none_selected,
+        )))
+        .step(pick(7, 18))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition(
+            "the relay's order applies",
+            one_selected,
+        )))
+        .run::<TheGame>()
+        .assert();
 }

@@ -1,7 +1,15 @@
 {
   "zugzug-nightly": {
     "total": 183703,
-    "grow": [],
-    "tierAllowance": {"bytes": 20480, "for": "the RTS sim (tiles, fog, A*, commands, HUD text) over the 2D starter's 161476 B floor"}
+    "grow": [
+      {
+        "bytes": 23796,
+        "for": "slice 2: buildings, training, combat, separation, win/loss, the context HUD, and the bridge for relay orders"
+      }
+    ],
+    "tierAllowance": {
+      "bytes": 45056,
+      "for": "the RTS sim (tiles, fog, A*, buildings, training, combat, commands, HUD text) and the host bridge that carries relay orders, over the 2D starter's 161476 B floor"
+    }
   }
 }

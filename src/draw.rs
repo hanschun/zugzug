@@ -1,17 +1,14 @@
 //! What is seen, from saved state only: the map, units and buildings in
 //! `present`, and each view's camera, fog of war and HUD in `view`.
-use crate::controls::{Armed, ButtonId, Controls, Layout};
+use crate::controls::{Armed, ButtonId, Context, Control, Controls, Layout};
 use crate::sim::{
-    self, Building, Cargo, Faction, Fog, FogState, PlayerId, Players, Task, Terrain, TileKind,
-    TilePos, Unit, SUB,
+    self, Building, BuildingKind, Cargo, Faction, Fog, FogState, Outcome, PlayerId, Players, Rect,
+    Task, Terrain, TileKind, TilePos, Unit, UnitKind, SHOT_TICKS, SUB,
 };
 use exact_game_2d::{Alignment, Blend, Shape, Text};
 use exact_game_core::math::{Pose, Vec2, Vec3};
 use exact_game_core::*;
 use exact_game_render_core::Place;
-
-/// The seat this machine plays and shows. Seat 0 until the lobby assigns seats.
-pub const LOCAL: PlayerId = PlayerId(0);
 
 const GRASS: [u8; 4] = [62, 112, 48, 255];
 const FOREST: [u8; 4] = [30, 74, 36, 255];
@@ -62,6 +59,7 @@ fn faction_colour(faction: Faction) -> ([u8; 4], [u8; 4]) {
 }
 
 pub fn present(read: &Read, present: &mut Present, _: &Settings) {
+    let local = read.resource::<Controls>().local;
     present.global(|out| {
         let terrain = out.resource::<Terrain>(read);
         let (w, h) = (f32::from(terrain.width), f32::from(terrain.height));
@@ -99,45 +97,99 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         let rect = building.rect();
         let seen = (rect.y..rect.y + rect.h)
             .flat_map(|y| (rect.x..rect.x + rect.w).map(move |x| TilePos::new(x, y)))
-            .any(|t| fog.get(&terrain, LOCAL, t) != FogState::Unexplored);
+            .any(|t| fog.get(&terrain, local, t) != FogState::Unexplored);
         if !seen {
             return;
         }
         let (body, trim) = faction_colour(players.seats[building.owner.index()].faction);
         let (x, y) = world(building.centre());
         let half = f32::from(rect.w) / 2.0 - 0.08;
+        let built = building.built();
+        let (body, trim) = if built {
+            (body, trim)
+        } else {
+            ([120, 100, 70, 255], [70, 56, 36, 255])
+        };
         out.instance("wall")
             .look(Shape::rounded_box(Vec2::splat(half), 0.12, trim).layer(L_BUILDING))
             .look(place(x, y));
         out.instance("roof")
-            .look(Shape::rounded_box(Vec2::splat(half - 0.3), 0.2, body).layer(L_BUILDING + 1))
+            .look(Shape::rounded_box(Vec2::splat(half - 0.25), 0.2, body).layer(L_BUILDING + 1))
             .look(place(x, y));
-        out.instance("door")
-            .look(
-                Shape::rounded_box(Vec2::new(0.25, 0.3), 0.08, [30, 20, 12, 255])
-                    .layer(L_BUILDING + 2),
-            )
-            .look(place(x, y - half + 0.3));
+        let name = match building.kind {
+            BuildingKind::TownHall => "HALL",
+            BuildingKind::Farm => "FARM",
+            BuildingKind::Barracks => "BARRACKS",
+            BuildingKind::LumberMill => "MILL",
+        };
+        let size = (0.4_f32).min(f32::from(rect.w) * 1.6 / name.len() as f32);
         out.instance("name")
             .look(
-                Text::new("HALL", 0.4, INK)
+                Text::new(name, size, INK)
                     .alignment(Alignment::Center)
                     .layer(L_BUILDING + 3),
             )
             .look(place(x, y + 0.1));
+        if building.selected {
+            out.instance("ring")
+                .look(
+                    Shape::rounded_box(Vec2::splat(half + 0.06), 0.12, [0, 0, 0, 0])
+                        .outline(0.06, SELECTED)
+                        .blend(Blend::Alpha)
+                        .layer(L_MARK),
+                )
+                .look(place(x, y));
+        }
+        let hurt = building.hp < building.kind.hp();
+        let bars = [
+            (hurt || building.selected).then(|| {
+                (
+                    f32::from(building.hp) / f32::from(building.kind.hp()),
+                    SELECTED,
+                )
+            }),
+            (!built).then(|| {
+                let total = f32::from(building.kind.build_ticks());
+                (f32::from(building.progress) / total, GOLD)
+            }),
+            building.training.map(|t| {
+                let total = f32::from(t.unit.stats().train);
+                (1.0 - f32::from(t.left) / total, [120, 200, 255, 255])
+            }),
+        ];
+        for (i, bar) in bars.into_iter().enumerate() {
+            let Some((done, colour)) = bar else { continue };
+            let by = y - half + 0.15 + i as f32 * 0.16;
+            meter(out, i as u32, x, by, half * 1.6, done, colour);
+        }
     });
     present.each::<Unit>(read, |_, unit, out| {
         let terrain = out.resource::<Terrain>(read);
         let fog = out.resource::<Fog>(read);
         let players = out.resource::<Players>(read);
-        if unit.owner != LOCAL && fog.get(&terrain, LOCAL, unit.tile()) != FogState::Visible {
+        if unit.owner != local && fog.get(&terrain, local, unit.tile()) != FogState::Visible {
             return;
         }
         let (fill, edge) = faction_colour(players.seats[unit.owner.index()].faction);
         let (x, y) = world(unit.at);
+        let shape = match unit.kind {
+            UnitKind::Worker => Shape::circle(0.26, fill),
+            UnitKind::Melee => Shape::rounded_box(Vec2::splat(0.3), 0.08, fill),
+            UnitKind::Ranged => Shape::circle(0.3, fill),
+        };
         out.instance("body")
-            .look(Shape::circle(0.28, fill).outline(0.05, edge).layer(L_UNIT))
+            .look(shape.outline(0.06, edge).layer(L_UNIT))
             .look(place(x, y));
+        let badge = match unit.kind {
+            UnitKind::Worker => None,
+            UnitKind::Melee => Some(Shape::rounded_box(Vec2::new(0.06, 0.2), 0.02, INK)),
+            UnitKind::Ranged => Some(Shape::ring(0.14, 0.05, INK)),
+        };
+        if let Some(badge) = badge {
+            out.instance("badge")
+                .look(badge.layer(L_UNIT + 1))
+                .look(place(x, y));
+        }
         let carried = match unit.cargo {
             Cargo::Empty => None,
             Cargo::Gold => Some(GOLD),
@@ -152,27 +204,42 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 )
                 .look(place(x + 0.2, y + 0.18));
         }
+        if unit.shot > 0 {
+            let (tx, ty) = world(unit.aim);
+            let done = 1.0 - f32::from(unit.shot) / f32::from(SHOT_TICKS);
+            let (px, py, r, colour) = if unit.kind == UnitKind::Ranged {
+                (
+                    x + (tx - x) * done,
+                    y + (ty - y) * done,
+                    0.08,
+                    [255, 236, 160, 255],
+                )
+            } else {
+                (tx, ty, 0.18 * (1.0 - done) + 0.05, [255, 120, 80, 220])
+            };
+            out.instance("shot")
+                .look(
+                    Shape::circle(r, colour)
+                        .blend(Blend::Alpha)
+                        .layer(L_MARK + 2),
+                )
+                .look(place(px, py));
+        }
+        let hurt = unit.hp < unit.kind.hp();
+        if hurt || unit.selected {
+            let done = f32::from(unit.hp) / f32::from(unit.kind.hp().max(1));
+            meter(out, 0, x, y + 0.5, 0.6, done, SELECTED);
+        }
         if !unit.selected {
             return;
         }
         out.instance("ring")
             .look(Shape::ring(0.4, 0.05, SELECTED).layer(L_MARK))
             .look(place(x, y));
-        let full = 0.6;
-        let left = full * f32::from(unit.hp) / f32::from(unit.kind.hp().max(1));
-        out.instance("hp-back")
-            .look(
-                Shape::rounded_box(Vec2::new(full / 2.0, 0.05), 0.0, [60, 14, 14, 255])
-                    .layer(L_MARK),
-            )
-            .look(place(x, y + 0.5));
-        out.instance("hp")
-            .look(Shape::rounded_box(Vec2::new(left / 2.0, 0.05), 0.0, SELECTED).layer(L_MARK + 1))
-            .look(place(x - (full - left) / 2.0, y + 0.5));
         let target = match unit.task {
-            Task::Move { goal } => Some(goal),
+            Task::Move { goal } | Task::AttackMove { goal } => Some(goal),
             Task::Harvest { target } => Some(target),
-            Task::Return { .. } | Task::Idle => None,
+            _ => None,
         };
         if let Some(t) = target {
             let (tx, ty) = tile_centre(t);
@@ -187,11 +254,27 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
     });
 }
 
+/// A thin bar of how much is done, centred on (x, y) in world units.
+fn meter(out: &mut Out<'_>, key: u32, x: f32, y: f32, full: f32, done: f32, colour: [u8; 4]) {
+    let left = full * done.clamp(0.0, 1.0);
+    if left < 0.02 {
+        return;
+    }
+    out.instance(&(100 + key * 2))
+        .look(Shape::rounded_box(Vec2::new(full / 2.0, 0.05), 0.0, [60, 14, 14, 255]).layer(L_MARK))
+        .look(place(x, y));
+    out.instance(&(101 + key * 2))
+        .look(Shape::rounded_box(Vec2::new(left / 2.0, 0.05), 0.0, colour).layer(L_MARK + 1))
+        .look(place(x - (full - left) / 2.0, y));
+}
+
 /// The camera over the local seat's view, then the fog and HUD over it.
 pub fn view(read: &Read, view: &mut ViewTick) {
     let size = view.size_points();
     let layout = Layout::new(size.width.round() as i32, size.height.round() as i32);
-    let control = read.resource::<Controls>().seats[LOCAL.index()];
+    let controls = *read.resource::<Controls>();
+    let local = controls.local;
+    let control = controls.seats[local.index()];
     let s = layout.scale as f32;
     let (cx, cy) = world(control.camera);
     view.camera(Camera::new(
@@ -209,11 +292,62 @@ pub fn view(read: &Read, view: &mut ViewTick) {
             cy - (py - layout.height as f32 / 2.0) / s,
         )
     };
-    fog(read, view, &layout, at);
-    hud(read, view, &layout, control, at);
+    ghost(read, view, local, control);
+    fog(read, view, &layout, local, at);
+    hud(read, view, &layout, local, control, at);
 }
 
-fn fog(read: &Read, view: &mut ViewTick, layout: &Layout, at: impl Fn(f32, f32) -> (f32, f32)) {
+/// The footprint a building would take under the pointer: green where it may stand.
+fn ghost(read: &Read, view: &mut ViewTick, local: PlayerId, control: Control) {
+    let Armed::Place { kind } = control.armed else {
+        return;
+    };
+    let origin = sim::origin_at(kind, TilePos::containing(control.hover));
+    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
+    let mut buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    let terrain = read.resource::<Terrain>();
+    let units: Vec<Unit> = units
+        .into_iter()
+        .map(|mut u| {
+            u.selected &= u.owner == local;
+            u
+        })
+        .collect();
+    let ok = sim::can_place(&terrain, &buildings, &units, kind, origin);
+    buildings.clear();
+    let size = kind.size();
+    let rect = Rect {
+        x: origin.x,
+        y: origin.y,
+        w: size,
+        h: size,
+    };
+    let centre = [
+        (i32::from(rect.x) * 2 + i32::from(rect.w)) * SUB / 2,
+        (i32::from(rect.y) * 2 + i32::from(rect.h)) * SUB / 2,
+    ];
+    let (x, y) = world(centre);
+    let colour = if ok {
+        [96, 240, 96, 90]
+    } else {
+        [240, 70, 60, 110]
+    };
+    view.instance("ghost")
+        .look(
+            Shape::rounded_box(Vec2::splat(f32::from(size) / 2.0), 0.05, colour)
+                .blend(Blend::Alpha)
+                .layer(L_MARK + 4),
+        )
+        .look(place(x, y));
+}
+
+fn fog(
+    read: &Read,
+    view: &mut ViewTick,
+    layout: &Layout,
+    local: PlayerId,
+    at: impl Fn(f32, f32) -> (f32, f32),
+) {
     let terrain = read.resource::<Terrain>();
     let fog = read.resource::<Fog>();
     // Only the tiles on screen, a tile of margin around them.
@@ -226,7 +360,7 @@ fn fog(read: &Read, view: &mut ViewTick, layout: &Layout, at: impl Fn(f32, f32) 
     for ty in rows {
         for tx in cols.clone() {
             let t = TilePos::new(tx as i16, ty as i16);
-            let shade = match fog.get(&terrain, LOCAL, t) {
+            let shade = match fog.get(&terrain, local, t) {
                 FogState::Visible => continue,
                 FogState::Explored => [0, 0, 0, 130],
                 FogState::Unexplored => [0, 0, 0, 255],
@@ -247,7 +381,8 @@ fn hud(
     read: &Read,
     view: &mut ViewTick,
     layout: &Layout,
-    control: crate::controls::Control,
+    local: PlayerId,
+    control: Control,
     at: impl Fn(f32, f32) -> (f32, f32),
 ) {
     let s = layout.scale as f32;
@@ -295,11 +430,18 @@ fn hud(
     panel(view, "top", 0.0, 0.0, w, top, PANEL, L_HUD);
     panel(view, "bar", 0.0, h - bar, w, bar, PANEL, L_HUD);
 
-    let seat = read.resource::<Players>().seats[LOCAL.index()];
-    let (used, cap) = sim::food(read, LOCAL);
+    let players = *read.resource::<Players>();
+    let seat = players.seats[local.index()];
+    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
+    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    let (used, cap) = sim::food(&units, &buildings, local);
     let line = format!(
-        "GOLD {}  LUMBER {}  FOOD {}/{}",
-        seat.gold, seat.lumber, used, cap
+        "GOLD {}  LUMBER {}  FOOD {}/{}  P{}",
+        seat.gold,
+        seat.lumber,
+        used,
+        cap,
+        local.0 + 1
     );
     let size = (top - 10.0).min(w / line.len() as f32 / 0.8).max(6.0);
     text(
@@ -312,23 +454,15 @@ fn hud(
         Alignment::Start,
     );
 
-    let narrow = layout.buttons[0].w < 70;
-    for (i, b) in layout.buttons.iter().enumerate() {
-        let armed = matches!(
-            (b.id, control.armed),
-            (ButtonId::Move, Armed::Move) | (ButtonId::Harvest, Armed::Harvest)
-        );
-        let held =
-            matches!(b.id, ButtonId::Pan(x, y) if [x, y] == control.pan && control.pan != [0, 0]);
-        let fill = if armed || held { ARMED } else { BUTTON };
-        let (x, y, bw, bh) = (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+    let faction = seat.faction;
+    let slots = Context::of(&units, &buildings, local).slots(control.armed);
+    let narrow = layout.slots[0].w < 70;
+    let mut i = 0;
+    let mut button = |view: &mut ViewTick, area: crate::controls::Area, label: &str, lit: bool| {
+        let fill = if lit { ARMED } else { BUTTON };
+        let (x, y, bw, bh) = (area.x as f32, area.y as f32, area.w as f32, area.h as f32);
         panel(view, &format!("button{i}"), x, y, bw, bh, fill, L_HUD + 1);
-        let label = match (narrow, b.id) {
-            (true, ButtonId::Harvest) => "HARV",
-            (true, ButtonId::Return) => "BACK",
-            _ => b.label,
-        };
-        let size = (bh * 0.4).min(bw * 0.9 / (label.len() as f32 * 0.75));
+        let size = (bh * 0.4).min(bw * 0.9 / (label.len().max(1) as f32 * 0.75));
         text(
             view,
             &format!("label{i}"),
@@ -338,29 +472,62 @@ fn hud(
             size,
             Alignment::Center,
         );
+        i += 1;
+    };
+    for (area, id) in layout.slots.iter().zip(slots) {
+        let Some(id) = id else { continue };
+        let lit = matches!(
+            (id, control.armed),
+            (ButtonId::Move, Armed::Move)
+                | (ButtonId::Harvest, Armed::Harvest)
+                | (ButtonId::Attack, Armed::Attack)
+        ) || matches!((id, control.armed), (ButtonId::Place(a), Armed::Place { kind }) if a == kind);
+        button(view, *area, label(id, faction, narrow), lit);
+    }
+    for (area, dir) in layout.pads {
+        let label = match dir {
+            [-1, 0] => "<",
+            [0, -1] => "^",
+            [0, 1] => "v",
+            _ => ">",
+        };
+        button(view, area, label, control.pan == dir);
     }
 
-    let mine: Vec<Unit> = read
-        .query::<&Unit>()
+    let mine: Vec<Unit> = units
         .iter()
-        .filter(|(_, u)| u.owner == LOCAL && u.selected)
-        .map(|(_, u)| *u)
+        .filter(|u| u.owner == local && u.selected)
+        .copied()
         .collect();
     let status = match mine.as_slice() {
-        [] if control.armed != Armed::None => "TAP A TILE".to_string(),
-        [] => String::new(),
+        _ if matches!(control.armed, Armed::Place { .. }) => "TAP WHERE TO BUILD".to_string(),
+        [] if control.armed != Armed::None && control.armed != Armed::Menu => {
+            "TAP A TILE".to_string()
+        }
+        [] => buildings
+            .iter()
+            .find(|b| b.owner == local && b.selected)
+            .map(|b| match b.training {
+                Some(t) => format!("TRAINING {}", unit_name(t.unit, faction)),
+                None if !b.built() => "UNDER CONSTRUCTION".to_string(),
+                None => format!("HP {}/{}", b.hp, b.kind.hp()),
+            })
+            .unwrap_or_default(),
         [one] => {
             let doing = match (one.task, one.cargo) {
                 (Task::Idle, _) => "IDLE",
                 (Task::Move { .. }, _) => "MOVING",
+                (Task::AttackMove { .. }, _) => "ADVANCING",
+                (Task::Attack { .. }, _) => "FIGHTING",
+                (Task::Build { .. }, _) => "BUILDING",
                 (Task::Harvest { .. }, _) if one.work > 0 => "HARVESTING",
                 (Task::Harvest { .. }, _) => "GOING TO HARVEST",
                 (Task::Return { .. }, Cargo::Gold) => "CARRYING GOLD",
                 (Task::Return { .. }, _) => "CARRYING LUMBER",
             };
-            format!("{}  {}", worker_name(read, one.owner), doing)
+            format!("{}  HP {}  {}", unit_name(one.kind, faction), one.hp, doing)
         }
-        many => format!("{} {}S", many.len(), worker_name(read, LOCAL)),
+        many => format!("{} UNITS", many.len()),
     };
     let size = 12.0_f32.min(w / 30.0).max(7.0);
     text(
@@ -372,6 +539,29 @@ fn hud(
         size,
         Alignment::Start,
     );
+
+    let banner = match players.outcome {
+        Outcome::InProgress => None,
+        Outcome::Winner { player } if player == local => Some("VICTORY"),
+        Outcome::Winner { .. } => Some("DEFEAT"),
+        Outcome::Draw => Some("DRAW"),
+    };
+    if let Some(banner) = banner {
+        let bw = (w * 0.7).min(420.0);
+        let bh = 70.0_f32.min(h / 5.0);
+        let (x, y) = ((w - bw) / 2.0, (h - bh) / 2.0);
+        panel(view, "banner", x, y, bw, bh, [20, 14, 8, 230], L_HUD + 2);
+        let size = (bh * 0.55).min(bw * 0.9 / (banner.len() as f32 * 0.75));
+        text(
+            view,
+            "banner-text",
+            banner,
+            w / 2.0,
+            h / 2.0 + size * 0.4,
+            size,
+            Alignment::Center,
+        );
+    }
 
     if let Some(drag) = control.drag.filter(|d| d.moved && !d.order) {
         let (ax, ay) = world(drag.from);
@@ -391,9 +581,34 @@ fn hud(
     }
 }
 
-fn worker_name(read: &Read, player: PlayerId) -> &'static str {
-    match read.resource::<Players>().seats[player.index()].faction {
-        Faction::Orc => "PEON",
-        Faction::Human => "PEASANT",
+fn label(id: ButtonId, faction: Faction, narrow: bool) -> &'static str {
+    match (id, narrow) {
+        (ButtonId::Move, _) => "MOVE",
+        (ButtonId::Harvest, true) => "HARV",
+        (ButtonId::Harvest, false) => "HARVEST",
+        (ButtonId::Return, true) => "BACK",
+        (ButtonId::Return, false) => "RETURN",
+        (ButtonId::Stop, _) => "STOP",
+        (ButtonId::Attack, true) => "ATK",
+        (ButtonId::Attack, false) => "ATTACK",
+        (ButtonId::Menu, _) => "BUILD",
+        (ButtonId::Cancel, true) => "BACK",
+        (ButtonId::Cancel, false) => "CANCEL",
+        (ButtonId::Place(BuildingKind::Farm), _) => "FARM",
+        (ButtonId::Place(BuildingKind::Barracks), true) => "BARR",
+        (ButtonId::Place(BuildingKind::Barracks), false) => "BARRACKS",
+        (ButtonId::Place(_), _) => "MILL",
+        (ButtonId::Train(unit), _) => unit_name(unit, faction),
+    }
+}
+
+fn unit_name(unit: UnitKind, faction: Faction) -> &'static str {
+    match (unit, faction) {
+        (UnitKind::Worker, Faction::Orc) => "PEON",
+        (UnitKind::Worker, Faction::Human) => "PEASANT",
+        (UnitKind::Melee, Faction::Orc) => "GRUNT",
+        (UnitKind::Melee, Faction::Human) => "FOOTMAN",
+        (UnitKind::Ranged, Faction::Orc) => "SPEAR",
+        (UnitKind::Ranged, Faction::Human) => "ARCHER",
     }
 }

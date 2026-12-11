@@ -9,12 +9,14 @@ pub mod sim;
 
 use exact_game_core::*;
 use exact_game_web::{Renderer, WebGame};
-use sim::{Building, Fog, Order, PlayerId, Players, Terrain, Unit, ORDER_TOPIC};
+use sim::{
+    Building, Fog, Order, PlayerId, Players, Terrain, Unit, HASH_EVERY, HASH_TOPIC, ORDER_TOPIC,
+};
 
 /// The game's identity, which a save carries and a load checks: change `logic` when
 /// a change to the rules makes an older save mean something else.
 pub const IDENTITY: Identity = Identity {
-    logic: 0x7a75_677a_7567_0001,
+    logic: 0x7a75_677a_7567_0002,
     content: 0,
 };
 
@@ -26,6 +28,11 @@ pub const SEED: u64 = 1;
 pub struct Args {
     /// No tick runs while this is set.
     pub paused: bool,
+    /// The seat this machine plays and shows (`0..=3`); the match itself never reads it.
+    pub seat: u8,
+    /// In a room: the local seat's orders leave as `zz.order` messages for the relay
+    /// and only the relay's orders are applied, the same on every machine.
+    pub online: bool,
 }
 
 components! {
@@ -34,6 +41,13 @@ components! {
 }
 
 pub struct TheGame;
+
+/// What an online seat emits every [`HASH_EVERY`] ticks for the relay to compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
+pub struct HashCheck {
+    pub tick: u32,
+    pub hash: u32,
+}
 
 impl Game for TheGame {
     type Args = Args;
@@ -47,21 +61,21 @@ impl Game for TheGame {
             .list(exact_game_render_core::list())
     }
 
-    fn setup(world: &mut World, _: &Args) {
+    fn setup(world: &mut World, args: &Args) {
         sim::setup(world);
-        controls::setup(world);
+        controls::setup(world, PlayerId(args.seat.min(PlayerId::COUNT as u8 - 1)));
     }
 
-    fn tick(world: &mut World, input: &Input, _: &Args) {
+    fn tick(world: &mut World, input: &Input, args: &Args) {
+        let player = world.resource::<controls::Controls>().local;
         let mut orders = Vec::new();
-        for seat in 0..PlayerId::COUNT as u8 {
-            let player = PlayerId(seat);
-            let commands = controls::read(world, input, player);
-            orders.extend(
-                commands
-                    .into_iter()
-                    .map(|command| Order { player, command }),
-            );
+        for command in controls::read(world, input, player) {
+            let order = Order { player, command };
+            if args.online {
+                world.emit(ORDER_TOPIC, order);
+            } else {
+                orders.push(order);
+            }
         }
         orders.extend(
             input
@@ -74,6 +88,16 @@ impl Game for TheGame {
             sim::command(world, order);
         }
         sim::advance(world);
+        let ticks = world.resource::<Players>().ticks;
+        if args.online && ticks.is_multiple_of(HASH_EVERY) {
+            world.emit(
+                HASH_TOPIC,
+                HashCheck {
+                    tick: ticks,
+                    hash: sim::checksum(world),
+                },
+            );
+        }
     }
 
     fn present(read: &Read, present: &mut Present, settings: &Settings) {
@@ -98,6 +122,11 @@ impl WebGame for TheGame {
 
 #[cfg(target_arch = "wasm32")]
 exact_game_web::export!(TheGame);
+// The page's bridge: it sends the relay's `zz.order`s in and hears this seat's out.
+#[cfg(target_arch = "wasm32")]
+exact_game_web::export_bridge!();
+#[cfg(target_arch = "wasm32")]
+exact_game_web::export_messages!();
 
 /// The window's keys and buttons, as the page binds them in `page.mjs`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,9 +139,9 @@ pub fn bindings() -> exact_game_native::Bindings {
     bindings
 }
 
-/// Each key and the action it presses: pan with WASD or the arrows; M, G, R and X
-/// for move, harvest, return and stop.
-pub const KEYS: [(&str, &str); 12] = [
+/// Each key and the action it presses: pan with WASD or the arrows; M, G, R, X
+/// and Q for move, harvest, return, stop and attack; 1 to 5 press the bar's slots.
+pub const KEYS: [(&str, &str); 19] = [
     ("pan_left", "ArrowLeft"),
     ("pan_left", "KeyA"),
     ("pan_right", "ArrowRight"),
@@ -125,4 +154,11 @@ pub const KEYS: [(&str, &str); 12] = [
     ("harvest", "KeyG"),
     ("return", "KeyR"),
     ("stop", "KeyX"),
+    ("attack", "KeyQ"),
+    ("slot1", "Digit1"),
+    ("slot2", "Digit2"),
+    ("slot3", "Digit3"),
+    ("slot4", "Digit4"),
+    ("slot5", "Digit5"),
+    ("cancel", "Escape"),
 ];
