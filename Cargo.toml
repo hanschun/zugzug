@@ -1,0 +1,42 @@
+[package]
+name = "zugzug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+exact-game-2d = { path = "engine/game/2d" }
+exact-game-core = { path = "engine/game/core" }
+exact-game-render-core = { path = "engine/game/render-core" }
+exact-game-web = { path = "engine/game/web" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+exact-game-native = { path = "engine/game/native" }
+
+[dev-dependencies]
+exact-game-scenario = { path = "engine/game/scenario" }
+
+# The engine this game builds against, through the `engine` link beside this file.
+[package.metadata.exact-game]
+engine = "4ee2c9f36e2e6750948239ccc37a582b548e76ca"
+
+# A workspace of its own: its own lock and target directory. Nothing under the link is a member.
+[workspace]
+exclude = ["engine"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+# The engine's profiles, which every command holds equal to the engine's.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+overflow-checks = true
+codegen-units = 1
