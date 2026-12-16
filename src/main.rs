@@ -8,7 +8,11 @@ fn main() -> std::process::ExitCode {
     use exact_game_web::WebGame;
     use zugzug::{bindings, Args, TheGame, IDENTITY, SEED};
 
-    let start = Start::new(IDENTITY, Args::default())
+    let args = Args {
+        ai: zugzug::sim::ai::NORMAL,
+        ..Args::default()
+    };
+    let start = Start::new(IDENTITY, args)
         .seed(SEED)
         .producers(<TheGame as WebGame>::producers);
     run::<TheGame>(Options {

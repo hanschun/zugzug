@@ -1,5 +1,6 @@
 //! The simulation: the match's saved state and the rules that advance it. It
 //! reads only [`Order`]s, never raw input, and draws nothing.
+pub mod ai;
 mod map;
 pub mod path;
 mod types;
@@ -25,6 +26,9 @@ pub const SHOT_TICKS: u8 = 10;
 pub const HASH_EVERY: u32 = 60;
 /// The message topic of an online seat's hash check.
 pub const HASH_TOPIC: &str = "zz.hash";
+/// The message topic (a `u8`) a page sends after loading another machine's save:
+/// the seat this machine plays.
+pub const SEAT_TOPIC: &str = "zz.seat";
 /// How far a selection reaches from a unit's centre.
 pub const PICK: i32 = 22;
 /// How far a worker looks for more trees when its own is cut.
@@ -48,7 +52,6 @@ pub struct Unit {
     /// Where the last blow landed, and ticks its tracer still shows.
     pub aim: [i32; 2],
     pub shot: u8,
-    pub selected: bool,
 }
 
 impl Unit {
@@ -65,7 +68,6 @@ impl Unit {
             cooldown: 0,
             aim: tile.centre(),
             shot: 0,
-            selected: false,
         }
     }
 
@@ -74,11 +76,21 @@ impl Unit {
     }
 }
 
-/// A unit in training: what it is and ticks left.
+/// A building's work in hand: what it makes and ticks left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
 pub struct Training {
-    pub unit: UnitKind,
+    pub job: Job,
     pub left: u16,
+}
+
+impl Training {
+    /// The unit it trains, if it trains one.
+    pub fn unit(self) -> Option<UnitKind> {
+        match self.job {
+            Job::Unit { kind } => Some(kind),
+            Job::Research { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Data)]
@@ -90,10 +102,36 @@ pub struct Building {
     /// Ticks of labour done; it stands once this reaches `kind.build_ticks()`.
     pub progress: u16,
     pub training: Option<Training>,
-    pub selected: bool,
+    /// A tower's ticks until its next shot, where it last landed, and ticks its
+    /// tracer still shows.
+    pub cooldown: u16,
+    pub aim: [i32; 2],
+    pub shot: u8,
 }
 
 impl Building {
+    /// A foundation (`progress` 0, one hit point) or, with `progress` at its
+    /// build ticks, a standing building at full hit points.
+    pub fn new(owner: PlayerId, kind: BuildingKind, origin: TilePos, built: bool) -> Building {
+        let mut b = Building {
+            owner,
+            kind,
+            origin,
+            hp: 1,
+            progress: 0,
+            training: None,
+            cooldown: 0,
+            aim: [0, 0],
+            shot: 0,
+        };
+        if built {
+            b.hp = kind.hp();
+            b.progress = kind.build_ticks();
+        }
+        b.aim = b.centre();
+        b
+    }
+
     pub fn rect(&self) -> Rect {
         let size = self.kind.size();
         Rect {
@@ -144,6 +182,11 @@ pub struct Seat {
     pub faction: Faction,
     pub gold: u32,
     pub lumber: u32,
+    /// Levels researched: weapons and armour for the seat's fighters.
+    pub weapons: u8,
+    pub armor: u8,
+    /// The computer plays this seat at this difficulty (`ai::EASY`, `ai::NORMAL`); 0 is a person.
+    pub ai: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Data)]
@@ -175,7 +218,7 @@ pub fn food(units: &[Unit], buildings: &[Building], player: PlayerId) -> (u32, u
     let mut used = units.iter().filter(|u| u.owner == player).count() as u32;
     let mut cap = 0;
     for b in buildings.iter().filter(|b| b.owner == player) {
-        used += u32::from(b.training.is_some());
+        used += u32::from(b.training.is_some_and(|t| t.unit().is_some()));
         if b.built() {
             cap += b.kind.food();
         }
@@ -184,11 +227,12 @@ pub fn food(units: &[Unit], buildings: &[Building], player: PlayerId) -> (u32, u
 }
 
 /// Whether a building of `kind` may stand with its top-left tile at `origin`:
-/// all grass, on the map, under no building and no unit but `builders`.
+/// all grass, on the map, under no building and no unit but the `builders`.
 pub fn can_place(
     terrain: &Terrain,
     buildings: &[Building],
-    units: &[Unit],
+    units: &[(Entity, Unit)],
+    builders: &[Entity],
     kind: BuildingKind,
     origin: TilePos,
 ) -> bool {
@@ -212,7 +256,7 @@ pub fn can_place(
         && buildings.iter().all(|b| clear_of(b.rect()))
         && units
             .iter()
-            .all(|u| u.selected && u.kind == UnitKind::Worker || !rect.contains(u.step))
+            .all(|(e, u)| builders.contains(e) || !rect.contains(u.step))
 }
 
 /// The top-left tile of a building of `kind` centred on the tile tapped.
@@ -277,8 +321,41 @@ pub fn unit_at(world: &World, player: PlayerId, at: [i32; 2]) -> Option<Entity> 
         .map(|(_, e)| e)
 }
 
-pub fn has_selection(world: &World, player: PlayerId) -> bool {
-    units_of(world, player).iter().any(|(_, u)| u.selected)
+/// What a selection box picks (corners in sixty-fourths of a tile): the player's
+/// units inside it; a box of one point picks the unit (else the own building)
+/// under it; nothing there picks nothing. Selecting is each machine's own view,
+/// never an order.
+pub fn pick(world: &World, player: PlayerId, from: [i32; 2], to: [i32; 2]) -> Vec<Entity> {
+    if from == to {
+        if let Some(unit) = unit_at(world, player, from) {
+            return vec![unit];
+        }
+        let tile = TilePos::containing(from);
+        return buildings(world)
+            .into_iter()
+            .filter(|(_, b)| b.owner == player && b.rect().contains(tile))
+            .map(|(e, _)| e)
+            .collect();
+    }
+    let (lo, hi) = (
+        [from[0].min(to[0]) - PICK, from[1].min(to[1]) - PICK],
+        [from[0].max(to[0]) + PICK, from[1].max(to[1]) + PICK],
+    );
+    units_of(world, player)
+        .into_iter()
+        .filter(|(_, u)| (lo[0]..=hi[0]).contains(&u.at[0]) && (lo[1]..=hi[1]).contains(&u.at[1]))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// Whether the entity is a live unit or building of the player.
+pub fn owns(world: &World, player: PlayerId, entity: Entity) -> bool {
+    if let Some(u) = world.get::<Unit>(entity) {
+        return u.owner == player && u.hp > 0;
+    }
+    world
+        .get::<Building>(entity)
+        .is_some_and(|b| b.owner == player && b.hp > 0)
 }
 
 fn distance2(a: [i32; 2], b: [i32; 2]) -> i64 {
@@ -300,19 +377,40 @@ fn enemy_at(world: &World, player: PlayerId, tile: TilePos) -> Option<Entity> {
     })
 }
 
-/// Applies one order to its seat's selection.
-pub fn command(world: &mut World, order: Order) {
+/// The order's units that are its seat's own and standing, in the order named.
+fn actors(world: &World, order: &Order) -> Vec<(Entity, Unit)> {
+    let mut out: Vec<(Entity, Unit)> = Vec::new();
+    for &e in &order.units {
+        let Some(u) = world.get::<Unit>(e).map(|u| *u) else {
+            continue;
+        };
+        if u.owner == order.player && u.hp > 0 && !out.iter().any(|(o, _)| *o == e) {
+            out.push((e, u));
+        }
+    }
+    out
+}
+
+/// The order's buildings that are its seat's own and finished, in the order named.
+fn sites(world: &World, order: &Order) -> Vec<(Entity, Building)> {
+    order
+        .units
+        .iter()
+        .filter_map(|&e| world.get::<Building>(e).map(|b| (e, *b)))
+        .filter(|(_, b)| b.owner == order.player && b.built())
+        .collect()
+}
+
+/// Applies one order to the units and buildings it names.
+pub fn command(world: &mut World, order: &Order) {
     let player = order.player;
     if player.index() >= PlayerId::COUNT {
         return;
     }
     let base = match order.command {
-        Command::Select {
-            start: from,
-            end: to,
-        } => return select(world, player, from, to),
-        Command::Build { kind, tile } => return build(world, player, kind, tile),
-        Command::Train { unit } => return train(world, player, unit),
+        Command::Build { kind, tile } => return build(world, order, kind, tile),
+        Command::Train { unit } => return train(world, order, unit),
+        Command::Research { upgrade } => return research(world, order, upgrade),
         Command::Stop => Task::Idle,
         Command::MoveTo { tile } => Task::Move { goal: tile },
         Command::ReturnCargo => Task::Return { resume: None },
@@ -323,10 +421,7 @@ pub fn command(world: &mut World, order: Order) {
         },
         Command::Smart { tile } => smart(world, player, tile),
     };
-    for (entity, unit) in units_of(world, player) {
-        if !unit.selected {
-            continue;
-        }
+    for (entity, unit) in actors(world, order) {
         let worker = unit.kind == UnitKind::Worker;
         let task = match base {
             Task::Harvest { .. } | Task::Build { .. } if !worker => Task::Move {
@@ -378,72 +473,40 @@ fn smart(world: &World, player: PlayerId, tile: TilePos) -> Task {
     }
 }
 
-fn select(world: &mut World, player: PlayerId, from: [i32; 2], to: [i32; 2]) {
-    let point = from == to;
-    let picked = point.then(|| unit_at(world, player, from)).flatten();
-    let tile = TilePos::containing(from);
-    let building = (point && picked.is_none())
-        .then(|| {
-            buildings(world)
-                .into_iter()
-                .find(|(_, b)| b.owner == player && b.rect().contains(tile))
-                .map(|(e, _)| e)
-        })
-        .flatten();
-    let (lo, hi) = (
-        [from[0].min(to[0]) - PICK, from[1].min(to[1]) - PICK],
-        [from[0].max(to[0]) + PICK, from[1].max(to[1]) + PICK],
-    );
-    for (entity, unit) in units_of(world, player) {
-        let inside = if point {
-            picked == Some(entity)
-        } else {
-            (lo[0]..=hi[0]).contains(&unit.at[0]) && (lo[1]..=hi[1]).contains(&unit.at[1])
-        };
-        if unit.selected != inside {
-            world.require_mut::<Unit>(entity).selected = inside;
-        }
-    }
-    for (entity, b) in buildings(world) {
-        let inside = b.owner == player && building == Some(entity);
-        if b.selected != inside {
-            world.require_mut::<Building>(entity).selected = inside;
-        }
-    }
+/// Whether the seat has a finished building of the kind.
+pub fn has_built(buildings: &[Building], player: PlayerId, kind: BuildingKind) -> bool {
+    buildings
+        .iter()
+        .any(|b| b.owner == player && b.kind == kind && b.built())
 }
 
-/// Lays a foundation where it may stand and the seat can pay, and sends the
-/// selected workers to raise it.
-fn build(world: &mut World, player: PlayerId, kind: BuildingKind, origin: TilePos) {
-    if kind == BuildingKind::TownHall {
-        return;
-    }
-    let all_units: Vec<Unit> = units(world).into_iter().map(|(_, u)| u).collect();
+/// Lays a foundation where it may stand, its prerequisite stands and the seat
+/// can pay, and sends the order's workers to raise it.
+fn build(world: &mut World, order: &Order, kind: BuildingKind, origin: TilePos) {
+    let player = order.player;
+    let all_units = units(world);
     let all_buildings: Vec<Building> = buildings(world).into_iter().map(|(_, b)| b).collect();
-    let workers: Vec<Entity> = units_of(world, player)
+    let workers: Vec<Entity> = actors(world, order)
         .into_iter()
-        .filter(|(_, u)| u.selected && u.kind == UnitKind::Worker)
+        .filter(|(_, u)| u.kind == UnitKind::Worker)
         .map(|(e, _)| e)
         .collect();
+    let allowed = kind != BuildingKind::Hall
+        && kind
+            .needs()
+            .is_none_or(|need| has_built(&all_buildings, player, need));
     let placed = can_place(
         &world.resource::<Terrain>(),
         &all_buildings,
         &all_units,
+        &workers,
         kind,
         origin,
     );
-    if workers.is_empty() || !placed || !pay(world, player, kind.cost()) {
+    if workers.is_empty() || !allowed || !placed || !pay(world, player, kind.cost()) {
         return;
     }
-    let site = world.spawn((Building {
-        owner: player,
-        kind,
-        origin,
-        hp: 1,
-        progress: 0,
-        training: None,
-        selected: false,
-    },));
+    let site = world.spawn((Building::new(player, kind, origin, false),));
     for worker in workers {
         let mut u = world.require_mut::<Unit>(worker);
         u.task = Task::Build { site };
@@ -463,27 +526,63 @@ fn pay(world: &World, player: PlayerId, (gold, lumber): (u32, u32)) -> bool {
     true
 }
 
-/// The seat's selected building starts a unit if it trains that kind, is idle,
+/// The first named building that trains the kind and is idle starts a unit, if
 /// the seat has food for it (and a lumber mill for ranged units) and can pay.
-fn train(world: &mut World, player: PlayerId, unit: UnitKind) {
+fn train(world: &mut World, order: &Order, unit: UnitKind) {
+    let player = order.player;
     let all_units: Vec<Unit> = units(world).into_iter().map(|(_, u)| u).collect();
-    let all: Vec<(Entity, Building)> = buildings(world);
-    let plain: Vec<Building> = all.iter().map(|(_, b)| *b).collect();
-    let Some(&(entity, b)) = all.iter().find(|(_, b)| b.owner == player && b.selected) else {
+    let plain: Vec<Building> = buildings(world).into_iter().map(|(_, b)| b).collect();
+    let Some((entity, _)) = sites(world, order)
+        .into_iter()
+        .find(|(_, b)| b.training.is_none() && b.kind.trains(unit))
+    else {
         return;
     };
     let (used, cap) = food(&all_units, &plain, player);
-    let mill = plain
-        .iter()
-        .any(|m| m.owner == player && m.kind == BuildingKind::LumberMill && m.built());
-    let ready = b.built() && b.training.is_none() && b.kind.trains(unit);
-    if !ready || used >= cap || (unit == UnitKind::Ranged && !mill) {
+    let mill = has_built(&plain, player, BuildingKind::LumberMill);
+    if used >= cap || (unit == UnitKind::Ranged && !mill) {
         return;
     }
     if pay(world, player, unit.stats().cost) {
         world.require_mut::<Building>(entity).training = Some(Training {
-            unit,
+            job: Job::Unit { kind: unit },
             left: unit.stats().train,
+        });
+    }
+}
+
+/// The level of an upgrade the seat would research next, if it may: below the
+/// top and not already under way at one of its blacksmiths.
+pub fn next_level(world: &World, player: PlayerId, upgrade: Upgrade) -> Option<u8> {
+    let seat = world.resource::<Players>().seats[player.index()];
+    let have = match upgrade {
+        Upgrade::Weapons => seat.weapons,
+        Upgrade::Armor => seat.armor,
+    };
+    let busy = buildings(world).iter().any(|(_, b)| {
+        b.owner == player
+            && b.training
+                .is_some_and(|t| t.job == Job::Research { upgrade })
+    });
+    (have < Upgrade::MAX && !busy).then_some(have + 1)
+}
+
+/// The first named idle blacksmith starts the upgrade's next level, if the seat can pay.
+fn research(world: &mut World, order: &Order, upgrade: Upgrade) {
+    let Some((entity, _)) = sites(world, order)
+        .into_iter()
+        .find(|(_, b)| b.kind == BuildingKind::Blacksmith && b.training.is_none())
+    else {
+        return;
+    };
+    let Some(level) = next_level(world, order.player, upgrade) else {
+        return;
+    };
+    let (gold, lumber, ticks) = upgrade.cost(level);
+    if pay(world, order.player, (gold, lumber)) {
+        world.require_mut::<Building>(entity).training = Some(Training {
+            job: Job::Research { upgrade },
+            left: ticks,
         });
     }
 }
@@ -499,6 +598,9 @@ pub fn advance(world: &mut World) {
         }
     }
     for (entity, b) in buildings(world) {
+        if b.kind == BuildingKind::Tower && b.built() {
+            tower(world, entity, b);
+        }
         let Some(t) = b.training else { continue };
         if t.left > 1 {
             world.require_mut::<Building>(entity).training = Some(Training {
@@ -507,11 +609,26 @@ pub fn advance(world: &mut World) {
             });
             continue;
         }
-        if let Some(tile) = free_beside(&grid, &occupied, b.rect()) {
-            let i = grid.index(tile).expect("a free tile is on the map");
-            occupied[i] += 1;
-            world.spawn((Unit::new(b.owner, t.unit, tile),));
-            world.require_mut::<Building>(entity).training = None;
+        match t.job {
+            Job::Research { upgrade } => {
+                let mut players = world.resource_mut::<Players>();
+                let seat = &mut players.seats[b.owner.index()];
+                let level = match upgrade {
+                    Upgrade::Weapons => &mut seat.weapons,
+                    Upgrade::Armor => &mut seat.armor,
+                };
+                *level = (*level + 1).min(Upgrade::MAX);
+                drop(players);
+                world.require_mut::<Building>(entity).training = None;
+            }
+            Job::Unit { kind } => {
+                if let Some(tile) = free_beside(&grid, &occupied, b.rect()) {
+                    let i = grid.index(tile).expect("a free tile is on the map");
+                    occupied[i] += 1;
+                    world.spawn((Unit::new(b.owner, kind, tile),));
+                    world.require_mut::<Building>(entity).training = None;
+                }
+            }
         }
     }
     let drops: Vec<Building> = buildings(world)
@@ -640,8 +757,57 @@ fn nearest_enemy(world: &World, unit: &Unit) -> Option<Entity> {
     })
 }
 
-/// One blow on a unit or building, at most its hit points.
+/// A tower shoots the nearest enemy unit in reach when its cooldown is spent;
+/// ties go to the lower entity.
+fn tower(world: &World, entity: Entity, b: Building) {
+    let mut t = b;
+    t.cooldown = t.cooldown.saturating_sub(1);
+    t.shot = t.shot.saturating_sub(1);
+    if t.cooldown == 0 {
+        let rect = b.rect();
+        let target = units(world)
+            .into_iter()
+            .filter(|(_, u)| u.owner != b.owner && u.hp > 0)
+            .filter(|(_, u)| {
+                let (dx, dy) = rect.gap(u.tile());
+                dx.max(dy) <= TOWER_RANGE
+            })
+            .min_by_key(|(e, u)| (distance2(u.at, b.centre()), *e));
+        if let Some((target, u)) = target {
+            strike(world, target, TOWER_DAMAGE);
+            t.cooldown = TOWER_COOLDOWN;
+            t.aim = u.at;
+            t.shot = SHOT_TICKS;
+        }
+    }
+    if t != b {
+        *world.require_mut::<Building>(entity) = t;
+    }
+}
+
+/// A fighter's blow with its seat's weapons, before the target's armour.
+fn blow(world: &World, unit: &Unit) -> u16 {
+    let base = unit.kind.stats().damage;
+    if !unit.kind.fights() {
+        return base;
+    }
+    let weapons = world.resource::<Players>().seats[unit.owner.index()].weapons;
+    base + Upgrade::STEP * u16::from(weapons)
+}
+
+/// One blow on a unit or building, at most its hit points; a fighter's armour
+/// takes from it, down to one.
 fn strike(world: &World, target: Entity, damage: u16) {
+    let armor = world
+        .get::<Unit>(target)
+        .map(|u| *u)
+        .filter(|u| u.kind.fights())
+        .map_or(0, |u| {
+            world.resource::<Players>().seats[u.owner.index()].armor
+        });
+    let damage = damage
+        .saturating_sub(Upgrade::STEP * u16::from(armor))
+        .max(1);
     if let Some(mut u) = world.get_mut::<Unit>(target) {
         u.hp = u.hp.saturating_sub(damage);
         return;
@@ -730,7 +896,7 @@ fn step_unit(world: &mut World, grid: &Grid, drops: &[Building], occupied: &[u8]
                 return;
             }
             if unit.cooldown == 0 {
-                strike(world, m.entity, stats.damage);
+                strike(world, m.entity, blow(world, unit));
                 unit.cooldown = stats.cooldown;
                 unit.aim = m.at;
                 unit.shot = SHOT_TICKS;
@@ -830,7 +996,7 @@ fn step_unit(world: &mut World, grid: &Grid, drops: &[Building], occupied: &[u8]
             let halls: Vec<Building> = buildings(world)
                 .into_iter()
                 .map(|(_, b)| b)
-                .filter(|b| b.kind == BuildingKind::TownHall)
+                .filter(|b| b.kind == BuildingKind::Hall)
                 .chain(drops.iter().copied())
                 .collect();
             let Some(hall) = nearest_drop(&halls, unit) else {
@@ -907,19 +1073,26 @@ fn nearest_drop(halls: &[Building], unit: &Unit) -> Option<Building> {
 /// A checksum of the shared match (units, buildings, seats), for the hash check
 /// online seats compare: FNV-1a over their encodings.
 pub fn checksum(world: &World) -> u32 {
+    let units: Vec<Unit> = units(world).into_iter().map(|(_, u)| u).collect();
+    let buildings: Vec<Building> = buildings(world).into_iter().map(|(_, b)| b).collect();
+    checksum_of(&units, &buildings, &world.resource::<Players>())
+}
+
+/// The checksum of units and buildings in entity order and the seats.
+pub fn checksum_of(units: &[Unit], buildings: &[Building], players: &Players) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     let mut feed = |bytes: Vec<u8>| {
         for b in bytes {
             hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
         }
     };
-    for (_, u) in units(world) {
-        feed(exact_game_core::data::encode(&u));
+    for u in units {
+        feed(exact_game_core::data::encode(u));
     }
-    for (_, b) in buildings(world) {
-        feed(exact_game_core::data::encode(&b));
+    for b in buildings {
+        feed(exact_game_core::data::encode(b));
     }
-    feed(exact_game_core::data::encode(&*world.resource::<Players>()));
+    feed(exact_game_core::data::encode(players));
     hash
 }
 

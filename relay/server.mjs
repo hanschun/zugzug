@@ -2,8 +2,8 @@
 // `?room=CODE` link; the relay gives each a seat, gathers every seat's orders,
 // and broadcasts them as numbered turns in one order, so every machine runs the
 // same deterministic match (delayed lockstep). It compares hash checks to catch
-// a desync, and replays the turn log (and the latest snapshot) to a late joiner
-// or a reconnecting seat. Message shapes follow Exact's draft relay RFC
+// a desync, and gives a late joiner or a reconnecting seat the latest snapshot (a
+// seat's save) and only the turns after it. Message shapes follow Exact's draft relay RFC
 // (hello/welcome, input, turn, hash_check, desync, snapshot).
 //
 //   bun relay/server.mjs            # ws://localhost:8787
@@ -44,7 +44,8 @@ export function startRelay({ port = 8787, turnMs = TURN_MS, log = () => {} } = {
     r.tokens[s] = token;
     r.seats[s] = ws;
     ws.data = { room: r.code, seat: s };
-    send(ws, { t: 'welcome', room: r.code, seat: s, slots: r.slots, token, ticks: TICKS_PER_TURN, snapshot: r.snapshot, turns: r.turns });
+    const since = r.snapshot?.turn ?? 0;
+    send(ws, { t: 'welcome', room: r.code, seat: s, slots: r.slots, token, ticks: TICKS_PER_TURN, snapshot: r.snapshot, turns: r.turns.slice(since) });
     broadcast(r, { t: 'roster', seats: roster(r) });
     if (!r.timer) r.timer = setInterval(() => turn(r), turnMs);
     log(`room ${r.code}: seat ${s} in`);
@@ -68,7 +69,7 @@ export function startRelay({ port = 8787, turnMs = TURN_MS, log = () => {} } = {
         return seat(ws, r, s);
       }
       case 'input':
-        if (here) here.pending.push({ seat: ws.data.seat, command: msg.command });
+        if (here) here.pending.push({ seat: ws.data.seat, units: Array.isArray(msg.units) ? msg.units : [], command: msg.command });
         return;
       case 'hash_check': {
         if (!here) return;
@@ -79,9 +80,12 @@ export function startRelay({ port = 8787, turnMs = TURN_MS, log = () => {} } = {
         if (here.hashes.size > 64) here.hashes.delete(here.hashes.keys().next().value);
         return;
       }
-      case 'snapshot':
-        if (here) here.snapshot = { turn: msg.turn | 0, data: String(msg.data ?? '') };
+      case 'snapshot': {
+        // Every seat sends one at the same turns; the first for a newer turn is kept.
+        const turn = msg.turn | 0;
+        if (here && turn > (here.snapshot?.turn ?? 0) && turn <= here.turns.length) here.snapshot = { turn, data: String(msg.data ?? '') };
         return;
+      }
       default:
         send(ws, { t: 'error', reason: `unknown message ${msg.t}` });
     }

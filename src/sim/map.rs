@@ -5,7 +5,7 @@ pub const MAP_WIDTH: i16 = 32;
 pub const MAP_HEIGHT: i16 = 24;
 
 /// `.` grass, `T` forest, `G` gold mine, `~` water, `^` rock; `1` and `2` are the
-/// top-left tiles of seat 0's and seat 1's town halls, on grass.
+/// top-left tiles of seat 0's and seat 1's halls, on grass.
 pub const MAP: [&str; MAP_HEIGHT as usize] = [
     "TTTTTTTTTTTTTTT~~TTTTTTTTTTTTTTT",
     "TTTTTTT........~~..TTTT........T",
@@ -84,27 +84,20 @@ pub fn setup(world: &mut World) {
     let mut players = Players::default();
     for (player, origin) in halls {
         let faction = if player.0 == 0 {
-            Faction::Orc
+            Faction::Ember
         } else {
-            Faction::Human
+            Faction::Tide
         };
         players.seats[player.index()] = Seat {
             active: true,
             faction,
             gold: STARTING_GOLD,
             lumber: STARTING_LUMBER,
+            ..Seat::default()
         };
         players.outcome = Outcome::InProgress;
-        let kind = BuildingKind::TownHall;
-        world.spawn((Building {
-            owner: player,
-            kind,
-            origin,
-            hp: kind.hp(),
-            progress: kind.build_ticks(),
-            training: None,
-            selected: false,
-        },));
+        let kind = BuildingKind::Hall;
+        world.spawn((Building::new(player, kind, origin, true),));
         let size = kind.size();
         for dy in 0..3 {
             let tile = TilePos::new(origin.x + size, origin.y + dy);

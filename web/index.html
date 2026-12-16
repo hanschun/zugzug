@@ -14,7 +14,8 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:
 <div id="lobby"><span id="mode">SOLO</span><button id="host">Host room</button><input id="code" maxlength="4" placeholder="CODE" aria-label="Room code"><button id="join">Join</button><button id="share" hidden>Copy link</button><button id="solo" hidden>Solo</button></div>
 <script type="module">
 import { open } from './host.mjs';
-const $ = s => document.querySelector(s), canvas = $('canvas'), status = $('#status');
+const $ = s => document.querySelector(s), status = $('#status');
+let canvas = $('canvas');
 const params = new URLSearchParams(location.search);
 const relayUrl = params.get('relay') ?? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname || 'localhost'}:8787`;
 document.addEventListener('contextmenu', event => event.preventDefault());
@@ -24,22 +25,58 @@ const say = text => { status.textContent = text; };
 window.addEventListener('pointerdown', e => { if (e.button === 2) game?.press('order'); }, { capture: true });
 window.addEventListener('pointerup', e => { if (e.button === 2) game?.release('order'); }, { capture: true });
 
-async function start(options) {
-  const was = game; game = null; await was?.close();
-  const opened = await open(canvas, { ...options, onError: say, onMessage: (topic, value) => {
-    if (topic === 'zz.order') ws?.send(JSON.stringify({ t: 'input', command: value.command }));
-    if (topic === 'zz.hash') ws?.send(JSON.stringify({ t: 'hash_check', tick: value.tick, hash: value.hash }));
-  } });
-  if (options.online) await opened.clock('held');
-  game = opened; say(''); canvas.focus(); return opened;
+// Starts run one at a time and the latest wins: a solo start still opening when a
+// room's welcome arrives is closed, never left in the room game's place.
+let opening = Promise.resolve(), starts = 0;
+function start(options) {
+  const mine = ++starts;
+  return opening = opening.catch(() => {}).then(async () => {
+    const was = game; game = null; await was?.close();
+    if (mine !== starts) return null;
+    // A canvas hands its drawing to one worker once: a new game gets a fresh canvas.
+    if (canvas.dataset.used) { const fresh = canvas.cloneNode(false); delete fresh.dataset.used; canvas.replaceWith(fresh); canvas = fresh; }
+    canvas.dataset.used = '1';
+    const opened = await open(canvas, { allowFallback: params.has('allow-fallback'), ...options, onError: say, onMessage: (topic, value) => {
+      if (opened !== game) return;
+      if (topic === 'zz.order') ws?.send(JSON.stringify({ t: 'input', units: value.units, command: value.command }));
+      if (topic === 'zz.hash') ws?.send(JSON.stringify({ t: 'hash_check', tick: value.tick, hash: value.hash }));
+    } });
+    if (options.online) await opened.clock('held');
+    if (mine !== starts) { await opened.close(); return null; }
+    game = opened; say(''); canvas.focus(); return opened;
+  });
 }
 
+// Every SNAP_TURNS turns each seat sends the relay a save, so a late joiner or a
+// reconnect loads it and replays only the turns after it.
+const SNAP_TURNS = 50;
+const toBase64 = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.slice(i, i + 8192)); return btoa(s); };
+const fromBase64 = text => Array.from(atob(text), c => c.charCodeAt(0));
+
 /** One relayed turn: every seat's orders in the relay's order, then its ticks. */
-function play(turn, g) {
+// Every turn waits for the room's game, so none that arrives while it opens is lost.
+let roomGame = Promise.resolve(null);
+function play(turn) {
+  const ready = roomGame;
   turns = turns.then(async () => {
-    if (g !== game || turn.n < stamp) return;
-    for (const o of turn.orders) await g.send('zz.order', { player: { 0: o.seat }, command: o.command });
-    await g.advance(turn.ticks); stamp = turn.n + 1;
+    const g = await ready;
+    if (!g || g !== game || turn.n < stamp) return;
+    for (const o of turn.orders) await g.send('zz.order', { player: { 0: o.seat }, units: o.units ?? [], command: o.command });
+    // A held clock neither draws nor hands over this seat's messages until asked.
+    await g.advance(turn.ticks); await g.draw(1); stamp = turn.n + 1;
+    if (stamp % SNAP_TURNS === 0) ws?.send(JSON.stringify({ t: 'snapshot', turn: stamp, data: toBase64(await g.save()) }));
+  }).catch(e => say(String(e)));
+}
+
+/** Loads the relay's save (another seat's world) and takes this machine's seat back. */
+function resume(snapshot) {
+  const ready = roomGame;
+  turns = turns.then(async () => {
+    const g = await ready;
+    if (!g || g !== game) return;
+    await g.load(fromBase64(snapshot.data));
+    await g.send('zz.seat', seat);
+    stamp = snapshot.turn;
   }).catch(e => say(String(e)));
 }
 
@@ -61,11 +98,13 @@ function connect(first) {
     if (msg.t === 'welcome') {
       seat = msg.seat; sessionStorage.setItem(`zz.${msg.room}`, msg.token); lobby(msg.room);
       stamp = 0; turns = Promise.resolve();
-      const g = await start({ seat, online: true });
+      roomGame = start({ seat, online: true });
       say(msg.turns.length ? `catching up ${msg.turns.length} turns…` : `room ${msg.room}: share the link`);
-      for (const t of msg.turns) play(t, g);
-      turns.then(() => g === game && say(''));
-    } else if (msg.t === 'turn') play(msg, game);
+      if (msg.snapshot) resume(msg.snapshot);
+      for (const t of msg.turns) play(t);
+      const ready = roomGame;
+      turns.then(async () => { const g = await ready; if (g && g === game) say(''); });
+    } else if (msg.t === 'turn') play(msg);
     else if (msg.t === 'roster') $('#mode').textContent = `ROOM ${new URL(location.href).searchParams.get('room')} · P${seat + 1} · ${msg.seats.filter(Boolean).length}/${msg.seats.length}`;
     else if (msg.t === 'desync') say(`desync at tick ${msg.tick}`);
     else if (msg.t === 'error') say(`relay: ${msg.reason}`);

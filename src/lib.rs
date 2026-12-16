@@ -1,4 +1,4 @@
-//! ZugZug: a Warcraft (1994)-inspired real-time strategy game. `sim` is the match
+//! ZugZug: an original real-time strategy game. `sim` is the match
 //! and its rules, fed only commands; `controls` turns each seat's mouse, touch and
 //! keys into those commands; `draw` shows the match.
 #![forbid(unsafe_code)]
@@ -11,12 +11,13 @@ use exact_game_core::*;
 use exact_game_web::{Renderer, WebGame};
 use sim::{
     Building, Fog, Order, PlayerId, Players, Terrain, Unit, HASH_EVERY, HASH_TOPIC, ORDER_TOPIC,
+    SEAT_TOPIC,
 };
 
 /// The game's identity, which a save carries and a load checks: change `logic` when
 /// a change to the rules makes an older save mean something else.
 pub const IDENTITY: Identity = Identity {
-    logic: 0x7a75_677a_7567_0002,
+    logic: 0x7a75_677a_7567_0003,
     content: 0,
 };
 
@@ -33,11 +34,14 @@ pub struct Args {
     /// In a room: the local seat's orders leave as `zz.order` messages for the relay
     /// and only the relay's orders are applied, the same on every machine.
     pub online: bool,
+    /// Solo only: the computer plays every other seat at this difficulty
+    /// (`sim::ai::EASY` or `sim::ai::NORMAL`); 0 leaves them idle.
+    pub ai: u8,
 }
 
 components! {
     saved: [Unit, Building],
-    resources: [Terrain, Fog, Players, controls::Controls],
+    resources: [Terrain, Fog, Players, controls::Controls, controls::Selection],
 }
 
 pub struct TheGame;
@@ -63,14 +67,27 @@ impl Game for TheGame {
 
     fn setup(world: &mut World, args: &Args) {
         sim::setup(world);
-        controls::setup(world, PlayerId(args.seat.min(PlayerId::COUNT as u8 - 1)));
+        let local = PlayerId(args.seat.min(PlayerId::COUNT as u8 - 1));
+        if !args.online {
+            let mut players = world.resource_mut::<Players>();
+            for (i, seat) in players.seats.iter_mut().enumerate() {
+                if seat.active && i != local.index() {
+                    seat.ai = args.ai;
+                }
+            }
+        }
+        controls::setup(world, local);
     }
 
     fn tick(world: &mut World, input: &Input, args: &Args) {
-        let player = world.resource::<controls::Controls>().local;
+        // A page that loads another machine's save says which seat is its own.
+        for m in input.messages().iter().filter(|m| m.topic == SEAT_TOPIC) {
+            if let Ok(seat) = m.value::<u8>() {
+                controls::setup(world, PlayerId(seat.min(PlayerId::COUNT as u8 - 1)));
+            }
+        }
         let mut orders = Vec::new();
-        for command in controls::read(world, input, player) {
-            let order = Order { player, command };
+        for order in controls::read(world, input) {
             if args.online {
                 world.emit(ORDER_TOPIC, order);
             } else {
@@ -84,7 +101,10 @@ impl Game for TheGame {
                 .filter(|m| m.topic == ORDER_TOPIC)
                 .filter_map(|m| m.value::<Order>().ok()),
         );
-        for order in orders {
+        for player in 0..PlayerId::COUNT as u8 {
+            orders.extend(sim::ai::think(world, PlayerId(player)));
+        }
+        for order in &orders {
             sim::command(world, order);
         }
         sim::advance(world);
@@ -140,8 +160,8 @@ pub fn bindings() -> exact_game_native::Bindings {
 }
 
 /// Each key and the action it presses: pan with WASD or the arrows; M, G, R, X
-/// and Q for move, harvest, return, stop and attack; 1 to 5 press the bar's slots.
-pub const KEYS: [(&str, &str); 19] = [
+/// and Q for move, harvest, return, stop and attack; 1 to 6 press the bar's slots.
+pub const KEYS: [(&str, &str); 20] = [
     ("pan_left", "ArrowLeft"),
     ("pan_left", "KeyA"),
     ("pan_right", "ArrowRight"),
@@ -160,5 +180,6 @@ pub const KEYS: [(&str, &str); 19] = [
     ("slot3", "Digit3"),
     ("slot4", "Digit4"),
     ("slot5", "Digit5"),
+    ("slot6", "Digit6"),
     ("cancel", "Escape"),
 ];

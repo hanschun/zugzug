@@ -1,10 +1,10 @@
 //! The shapes the page build reads: the game's arguments, input and names, the
-//! seed `page.mjs` states, and the bridge's messages: `zz.order` in from the relay,
-//! `zz.order` and `zz.hash` out to it.
+//! seed `page.mjs` states, and the bridge's messages: `zz.order` in from the relay
+//! and `zz.seat` after a loaded save, `zz.order` and `zz.hash` out to it.
 use exact_game_core::data::Shape;
 use exact_game_core::Data;
 use zugzug::controls::ACTIONS;
-use zugzug::sim::{Order, HASH_TOPIC, ORDER_TOPIC};
+use zugzug::sim::{Order, HASH_TOPIC, ORDER_TOPIC, SEAT_TOPIC};
 use zugzug::{HashCheck, TheGame, SEED};
 
 /// A shape as the page's wire module reads it, sequences and strings capped.
@@ -41,7 +41,8 @@ fn main() {
     let order = format!("{ORDER_TOPIC:?}:{}", shape(&Order::shape()));
     let hash = format!("{HASH_TOPIC:?}:{}", shape(&HashCheck::shape()));
     println!("export const publications = {{}};");
-    println!("export const messagesIn = {{{order}}};");
+    let seat = format!("{SEAT_TOPIC:?}:{}", shape(&u8::shape()));
+    println!("export const messagesIn = {{{order},{seat}}};");
     println!("export const messagesOut = {{{order},{hash}}};");
     println!(
         "export const bridgeWire = {};",

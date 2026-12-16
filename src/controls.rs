@@ -1,16 +1,17 @@
 //! Raw input to commands. The local seat's pointer (mouse or one finger), keys and
-//! on-screen buttons become [`Command`]s; the simulation sees nothing else. The
-//! camera and the half-made gesture are saved per seat, so every machine turns
-//! the same input into the same commands. Which seat is local is the host's
+//! on-screen buttons become [`Command`]s for the units it has selected; the
+//! simulation sees nothing else. The camera, the half-made gesture and the
+//! selection are this machine's own view: they are saved with it but never
+//! relayed, and the match never reads them. Which seat is local is the host's
 //! choice (`Args::seat`) and lives here, never in the match.
 use crate::sim::{
-    self, Building, BuildingKind, Command, PlayerId, TilePos, Unit, UnitKind, MAP_HEIGHT,
-    MAP_WIDTH, SUB,
+    self, Building, BuildingKind, Command, Order, PlayerId, TilePos, Unit, UnitKind, Upgrade,
+    MAP_HEIGHT, MAP_WIDTH, SUB,
 };
-use exact_game_core::{Data, Input, Player, PointerPhase, World};
+use exact_game_core::{Data, Entity, Input, Player, PointerPhase, World};
 
 /// The actions the local seat's keys and mouse buttons press.
-pub const ACTIONS: [&str; 16] = [
+pub const ACTIONS: [&str; 17] = [
     "pan_left",
     "pan_right",
     "pan_up",
@@ -25,6 +26,7 @@ pub const ACTIONS: [&str; 16] = [
     "slot3",
     "slot4",
     "slot5",
+    "slot6",
     "cancel",
     "order",
 ];
@@ -34,7 +36,7 @@ pub const PAN: i32 = 12;
 /// How far a pointer moves, in points, before a press becomes a drag.
 pub const DRAG_POINTS: i32 = 6;
 /// Command slots on the bar, left of the pan pad.
-pub const SLOTS: usize = 5;
+pub const SLOTS: usize = 6;
 
 /// A command button armed by a tap, waiting for the tile it applies to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Data)]
@@ -81,7 +83,15 @@ pub struct Control {
 pub struct Controls {
     /// The seat this machine plays and shows.
     pub local: PlayerId,
-    pub seats: [Control; PlayerId::COUNT],
+    pub view: Control,
+}
+
+/// The local seat's selected units, or one own building, in the order picked:
+/// a resource of its own so a pan redraws no unit.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Data)]
+pub struct Selection {
+    #[data(owned)]
+    pub units: Vec<Entity>,
 }
 
 /// What a button on the command bar does.
@@ -96,6 +106,7 @@ pub enum ButtonId {
     Place(BuildingKind),
     Cancel,
     Train(UnitKind),
+    Research(Upgrade),
 }
 
 /// What the seat has selected, which decides the bar's buttons.
@@ -108,61 +119,64 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn of(units: &[Unit], buildings: &[Building], player: PlayerId) -> Context {
-        let mine = units.iter().filter(|u| u.owner == player && u.selected);
+    /// What the selected entities are, read through any lookup of a unit or a building.
+    pub fn of(
+        selected: &[Entity],
+        unit: impl Fn(Entity) -> Option<Unit>,
+        building: impl Fn(Entity) -> Option<Building>,
+    ) -> Context {
         let mut c = Context::default();
-        for u in mine {
-            c.workers |= u.kind == UnitKind::Worker;
-            c.fighters |= u.kind.fights();
+        for &e in selected {
+            if let Some(u) = unit(e) {
+                c.workers |= u.kind == UnitKind::Worker;
+                c.fighters |= u.kind.fights();
+            } else if let Some(b) = building(e).filter(|b| b.built()) {
+                c.building = c.building.or(Some(b.kind));
+            }
         }
-        c.building = buildings
-            .iter()
-            .find(|b| b.owner == player && b.selected && b.built())
-            .map(|b| b.kind);
         c
     }
 
-    pub fn of_world(world: &World, player: PlayerId) -> Context {
-        let units: Vec<Unit> = sim::units(world).into_iter().map(|(_, u)| u).collect();
-        let buildings: Vec<Building> = sim::buildings(world).into_iter().map(|(_, b)| b).collect();
-        Context::of(&units, &buildings, player)
+    pub fn of_world(world: &World, selected: &[Entity]) -> Context {
+        Context::of(
+            selected,
+            |e| world.get::<Unit>(e).map(|u| *u),
+            |e| world.get::<Building>(e).map(|b| *b),
+        )
     }
 
     /// The bar's command slots, left to right.
     pub fn slots(self, armed: Armed) -> [Option<ButtonId>; SLOTS] {
         use ButtonId::*;
+        let mut slots = [None; SLOTS];
+        let fill = |slots: &mut [Option<ButtonId>; SLOTS], ids: &[ButtonId]| {
+            for (slot, id) in slots.iter_mut().zip(ids) {
+                *slot = Some(*id);
+            }
+        };
         if armed == Armed::Menu || matches!(armed, Armed::Place { .. }) {
-            return [
-                Some(Place(BuildingKind::Farm)),
-                Some(Place(BuildingKind::Barracks)),
-                Some(Place(BuildingKind::LumberMill)),
-                None,
-                Some(Cancel),
-            ];
+            let laid = BuildingKind::LAID.map(Place);
+            fill(&mut slots, &laid);
+            slots[SLOTS - 1] = Some(Cancel);
+        } else if self.workers {
+            fill(&mut slots, &[Move, Harvest, Return, Menu, Stop, Attack]);
+        } else if self.fighters {
+            fill(&mut slots, &[Move, Attack, Stop]);
+        } else {
+            match self.building {
+                Some(BuildingKind::Hall) => fill(&mut slots, &[Train(UnitKind::Worker)]),
+                Some(BuildingKind::Barracks) => fill(
+                    &mut slots,
+                    &[Train(UnitKind::Melee), Train(UnitKind::Ranged)],
+                ),
+                Some(BuildingKind::Blacksmith) => fill(
+                    &mut slots,
+                    &[Research(Upgrade::Weapons), Research(Upgrade::Armor)],
+                ),
+                _ => {}
+            }
         }
-        if self.workers {
-            return [
-                Some(Move),
-                Some(Harvest),
-                Some(Return),
-                Some(Menu),
-                Some(Stop),
-            ];
-        }
-        if self.fighters {
-            return [Some(Move), Some(Attack), Some(Stop), None, None];
-        }
-        match self.building {
-            Some(BuildingKind::TownHall) => [Some(Train(UnitKind::Worker)), None, None, None, None],
-            Some(BuildingKind::Barracks) => [
-                Some(Train(UnitKind::Melee)),
-                Some(Train(UnitKind::Ranged)),
-                None,
-                None,
-                None,
-            ],
-            _ => [None; SLOTS],
-        }
+        slots
     }
 }
 
@@ -243,18 +257,21 @@ impl Layout {
     }
 }
 
-/// Where each seat's camera starts: over its town hall.
+/// The local seat's view: its camera over its hall, nothing selected.
 pub fn setup(world: &mut World, local: PlayerId) {
     let mut controls = Controls {
         local,
         ..Controls::default()
     };
-    for (_, b) in sim::buildings(world) {
-        let c = &mut controls.seats[b.owner.index()];
-        c.camera = clamp_camera(b.centre());
-        c.hover = c.camera;
+    let hall = sim::buildings(world)
+        .into_iter()
+        .find(|(_, b)| b.owner == local);
+    if let Some((_, b)) = hall {
+        controls.view.camera = clamp_camera(b.centre());
+        controls.view.hover = controls.view.camera;
     }
     world.insert_resource(controls);
+    world.insert_resource(Selection::default());
 }
 
 fn clamp_camera(at: [i32; 2]) -> [i32; 2] {
@@ -279,18 +296,36 @@ fn press(c: &mut Control, id: ButtonId, commands: &mut Vec<Command>) {
             commands.push(Command::Stop);
         }
         ButtonId::Train(unit) => commands.push(Command::Train { unit }),
+        ButtonId::Research(upgrade) => commands.push(Command::Research { upgrade }),
     }
 }
 
-/// The commands the local seat's input (device `Player(0)`) makes this tick, in
-/// the order it made them.
-pub fn read(world: &mut World, input: &Input, player: PlayerId) -> Vec<Command> {
+/// The orders the local seat's input (device `Player(0)`) makes this tick, in the
+/// order it made them, each for the units selected when it was given. Selecting
+/// changes only this machine's view.
+pub fn read(world: &mut World, input: &Input) -> Vec<Order> {
     let keys = input.player(Player(0));
-    let was = world.resource::<Controls>().seats[player.index()];
-    let mut c = was;
+    let was = *world.resource::<Controls>();
+    let was_selected = world.resource::<Selection>().units.clone();
+    let player = was.local;
+    let mut c = was.view;
+    let mut selected = was_selected.clone();
+    selected.retain(|&e| sim::owns(world, player, e));
     let mut commands = Vec::new();
+    let mut orders = Vec::new();
+    let flush = |commands: &mut Vec<Command>, selected: &[Entity], orders: &mut Vec<Order>| {
+        for command in commands.drain(..) {
+            if !selected.is_empty() {
+                orders.push(Order {
+                    player,
+                    units: selected.to_vec(),
+                    command,
+                });
+            }
+        }
+    };
     let down = |action| keys.held(action) || keys.pressed(action);
-    let slots = Context::of_world(world, player).slots(c.armed);
+    let slots = Context::of_world(world, &selected).slots(c.armed);
     for (action, id) in [
         ("move", ButtonId::Move),
         ("harvest", ButtonId::Harvest),
@@ -303,7 +338,7 @@ pub fn read(world: &mut World, input: &Input, player: PlayerId) -> Vec<Command> 
             press(&mut c, id, &mut commands);
         }
     }
-    for (i, action) in ["slot1", "slot2", "slot3", "slot4", "slot5"]
+    for (i, action) in ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6"]
         .iter()
         .enumerate()
     {
@@ -311,6 +346,7 @@ pub fn read(world: &mut World, input: &Input, player: PlayerId) -> Vec<Command> 
             press(&mut c, id, &mut commands);
         }
     }
+    flush(&mut commands, &selected, &mut orders);
     let order = down("order");
     for pointer in keys.pointers() {
         let layout = Layout::of(pointer.view_size);
@@ -354,12 +390,12 @@ pub fn read(world: &mut World, input: &Input, player: PlayerId) -> Vec<Command> 
                     drag.to = world_at;
                     let placing = matches!(c.armed, Armed::Place { .. });
                     if drag.moved && !drag.order && !placing {
-                        commands.push(Command::Select {
-                            start: drag.from,
-                            end: drag.to,
-                        });
+                        selected = sim::pick(world, player, drag.from, drag.to);
                     } else {
-                        commands.push(tap(world, player, &mut c, drag));
+                        match tap(world, player, &mut c, &selected, drag) {
+                            Ok(command) => commands.push(command),
+                            Err(picked) => selected = picked,
+                        }
                     }
                 }
             }
@@ -368,40 +404,48 @@ pub fn read(world: &mut World, input: &Input, player: PlayerId) -> Vec<Command> 
                 c.drag = None;
             }
         }
+        flush(&mut commands, &selected, &mut orders);
     }
     let pan = [
         i32::from(c.pan[0]) + i32::from(down("pan_right")) - i32::from(down("pan_left")),
         i32::from(c.pan[1]) + i32::from(down("pan_down")) - i32::from(down("pan_up")),
     ];
     c.camera = clamp_camera([c.camera[0] + pan[0] * PAN, c.camera[1] + pan[1] * PAN]);
-    if c != was {
-        world.resource_mut::<Controls>().seats[player.index()] = c;
+    if c != was.view {
+        world.resource_mut::<Controls>().view = c;
     }
-    commands
+    if selected != was_selected {
+        world.resource_mut::<Selection>().units = selected;
+    }
+    orders
 }
 
-/// A press released where it began: a command where one is meant, else a selection.
-fn tap(world: &World, player: PlayerId, c: &mut Control, drag: Drag) -> Command {
+/// A press released where it began: a command where one is meant, else what it selects.
+fn tap(
+    world: &World,
+    player: PlayerId,
+    c: &mut Control,
+    selected: &[Entity],
+    drag: Drag,
+) -> Result<Command, Vec<Entity>> {
     let tile = TilePos::containing(drag.to);
     match std::mem::take(&mut c.armed) {
-        Armed::Move => return Command::MoveTo { tile },
-        Armed::Harvest => return Command::Harvest { tile },
-        Armed::Attack => return Command::Attack { tile },
+        Armed::Move => return Ok(Command::MoveTo { tile }),
+        Armed::Harvest => return Ok(Command::Harvest { tile }),
+        Armed::Attack => return Ok(Command::Attack { tile }),
         Armed::Place { kind } => {
-            return Command::Build {
+            return Ok(Command::Build {
                 kind,
                 tile: sim::origin_at(kind, tile),
-            }
+            })
         }
         Armed::None | Armed::Menu => {}
     }
     let own_unit = sim::unit_at(world, player, drag.to).is_some();
-    if drag.order || (!own_unit && sim::has_selection(world, player)) {
-        Command::Smart { tile }
+    let commands_units = selected.iter().any(|&e| world.get::<Unit>(e).is_some());
+    if drag.order || (!own_unit && commands_units) {
+        Ok(Command::Smart { tile })
     } else {
-        Command::Select {
-            start: drag.to,
-            end: drag.to,
-        }
+        Err(sim::pick(world, player, drag.to, drag.to))
     }
 }

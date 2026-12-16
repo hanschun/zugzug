@@ -1,9 +1,10 @@
 //! What is seen, from saved state only: the map, units and buildings in
 //! `present`, and each view's camera, fog of war and HUD in `view`.
-use crate::controls::{Armed, ButtonId, Context, Control, Controls, Layout};
+use crate::controls::{Armed, ButtonId, Context, Control, Controls, Layout, Selection};
 use crate::sim::{
-    self, Building, BuildingKind, Cargo, Faction, Fog, FogState, Outcome, PlayerId, Players, Rect,
-    Task, Terrain, TileKind, TilePos, Unit, UnitKind, SHOT_TICKS, SUB,
+    self, Building, BuildingKind, Cargo, Faction, Fog, FogState, Job, Outcome, PlayerId, Players,
+    Rect, Seat, Task, Terrain, TileKind, TilePos, Training, Unit, UnitKind, Upgrade, SHOT_TICKS,
+    SUB,
 };
 use exact_game_2d::{Alignment, Blend, Shape, Text};
 use exact_game_core::math::{Pose, Vec2, Vec3};
@@ -53,8 +54,8 @@ fn tile_centre(t: TilePos) -> (f32, f32) {
 
 fn faction_colour(faction: Faction) -> ([u8; 4], [u8; 4]) {
     match faction {
-        Faction::Orc => ([96, 150, 64, 255], [40, 60, 24, 255]),
-        Faction::Human => ([70, 120, 214, 255], [24, 40, 90, 255]),
+        Faction::Ember => ([96, 150, 64, 255], [40, 60, 24, 255]),
+        Faction::Tide => ([70, 120, 214, 255], [24, 40, 90, 255]),
     }
 }
 
@@ -90,10 +91,11 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             }
         }
     });
-    present.each::<Building>(read, |_, building, out| {
+    present.each::<Building>(read, |entity, building, out| {
         let terrain = out.resource::<Terrain>(read);
         let fog = out.resource::<Fog>(read);
         let players = out.resource::<Players>(read);
+        let selected = out.resource::<Selection>(read).units.contains(&entity);
         let rect = building.rect();
         let seen = (rect.y..rect.y + rect.h)
             .flat_map(|y| (rect.x..rect.x + rect.w).map(move |x| TilePos::new(x, y)))
@@ -116,12 +118,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         out.instance("roof")
             .look(Shape::rounded_box(Vec2::splat(half - 0.25), 0.2, body).layer(L_BUILDING + 1))
             .look(place(x, y));
-        let name = match building.kind {
-            BuildingKind::TownHall => "HALL",
-            BuildingKind::Farm => "FARM",
-            BuildingKind::Barracks => "BARRACKS",
-            BuildingKind::LumberMill => "MILL",
-        };
+        let name = building_name(building.kind, false);
         let size = (0.4_f32).min(f32::from(rect.w) * 1.6 / name.len() as f32);
         out.instance("name")
             .look(
@@ -130,7 +127,18 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                     .layer(L_BUILDING + 3),
             )
             .look(place(x, y + 0.1));
-        if building.selected {
+        if building.shot > 0 {
+            let (tx, ty) = world(building.aim);
+            let done = 1.0 - f32::from(building.shot) / f32::from(SHOT_TICKS);
+            out.instance("shot")
+                .look(
+                    Shape::circle(0.1, [255, 200, 120, 255])
+                        .blend(Blend::Alpha)
+                        .layer(L_MARK + 2),
+                )
+                .look(place(x + (tx - x) * done, y + (ty - y) * done));
+        }
+        if selected {
             out.instance("ring")
                 .look(
                     Shape::rounded_box(Vec2::splat(half + 0.06), 0.12, [0, 0, 0, 0])
@@ -142,7 +150,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         }
         let hurt = building.hp < building.kind.hp();
         let bars = [
-            (hurt || building.selected).then(|| {
+            (hurt || selected).then(|| {
                 (
                     f32::from(building.hp) / f32::from(building.kind.hp()),
                     SELECTED,
@@ -153,7 +161,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 (f32::from(building.progress) / total, GOLD)
             }),
             building.training.map(|t| {
-                let total = f32::from(t.unit.stats().train);
+                let total = f32::from(job_ticks(t, &players.seats[building.owner.index()]));
                 (1.0 - f32::from(t.left) / total, [120, 200, 255, 255])
             }),
         ];
@@ -163,10 +171,11 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             meter(out, i as u32, x, by, half * 1.6, done, colour);
         }
     });
-    present.each::<Unit>(read, |_, unit, out| {
+    present.each::<Unit>(read, |entity, unit, out| {
         let terrain = out.resource::<Terrain>(read);
         let fog = out.resource::<Fog>(read);
         let players = out.resource::<Players>(read);
+        let selected = out.resource::<Selection>(read).units.contains(&entity);
         if unit.owner != local && fog.get(&terrain, local, unit.tile()) != FogState::Visible {
             return;
         }
@@ -226,11 +235,11 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 .look(place(px, py));
         }
         let hurt = unit.hp < unit.kind.hp();
-        if hurt || unit.selected {
+        if hurt || selected {
             let done = f32::from(unit.hp) / f32::from(unit.kind.hp().max(1));
             meter(out, 0, x, y + 0.5, 0.6, done, SELECTED);
         }
-        if !unit.selected {
+        if !selected {
             return;
         }
         out.instance("ring")
@@ -254,6 +263,22 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
     });
 }
 
+/// Ticks a building's job takes in all, for its progress bar.
+fn job_ticks(t: Training, seat: &Seat) -> u16 {
+    let ticks = match t.job {
+        Job::Unit { kind } => kind.stats().train,
+        Job::Research { upgrade } => upgrade.cost(level(seat, upgrade) + 1).2,
+    };
+    ticks.max(1)
+}
+
+fn level(seat: &Seat, upgrade: Upgrade) -> u8 {
+    match upgrade {
+        Upgrade::Weapons => seat.weapons,
+        Upgrade::Armor => seat.armor,
+    }
+}
+
 /// A thin bar of how much is done, centred on (x, y) in world units.
 fn meter(out: &mut Out<'_>, key: u32, x: f32, y: f32, full: f32, done: f32, colour: [u8; 4]) {
     let left = full * done.clamp(0.0, 1.0);
@@ -274,7 +299,7 @@ pub fn view(read: &Read, view: &mut ViewTick) {
     let layout = Layout::new(size.width.round() as i32, size.height.round() as i32);
     let controls = *read.resource::<Controls>();
     let local = controls.local;
-    let control = controls.seats[local.index()];
+    let control = controls.view;
     let s = layout.scale as f32;
     let (cx, cy) = world(control.camera);
     view.camera(Camera::new(
@@ -292,29 +317,22 @@ pub fn view(read: &Read, view: &mut ViewTick) {
             cy - (py - layout.height as f32 / 2.0) / s,
         )
     };
-    ghost(read, view, local, control);
+    ghost(read, view, control);
     fog(read, view, &layout, local, at);
     hud(read, view, &layout, local, control, at);
 }
 
 /// The footprint a building would take under the pointer: green where it may stand.
-fn ghost(read: &Read, view: &mut ViewTick, local: PlayerId, control: Control) {
+fn ghost(read: &Read, view: &mut ViewTick, control: Control) {
     let Armed::Place { kind } = control.armed else {
         return;
     };
     let origin = sim::origin_at(kind, TilePos::containing(control.hover));
-    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
-    let mut buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    let units: Vec<_> = read.query::<&Unit>().iter().map(|(e, u)| (e, *u)).collect();
+    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
     let terrain = read.resource::<Terrain>();
-    let units: Vec<Unit> = units
-        .into_iter()
-        .map(|mut u| {
-            u.selected &= u.owner == local;
-            u
-        })
-        .collect();
-    let ok = sim::can_place(&terrain, &buildings, &units, kind, origin);
-    buildings.clear();
+    let selected = &read.resource::<Selection>().units;
+    let ok = sim::can_place(&terrain, &buildings, &units, selected, kind, origin);
     let size = kind.size();
     let rect = Rect {
         x: origin.x,
@@ -432,17 +450,38 @@ fn hud(
 
     let players = *read.resource::<Players>();
     let seat = players.seats[local.index()];
-    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
-    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
-    let (used, cap) = sim::food(&units, &buildings, local);
-    let line = format!(
-        "GOLD {}  LUMBER {}  FOOD {}/{}  P{}",
-        seat.gold,
-        seat.lumber,
-        used,
-        cap,
-        local.0 + 1
-    );
+    let units: Vec<(Entity, Unit)> = read.query::<&Unit>().iter().map(|(e, u)| (e, *u)).collect();
+    let buildings: Vec<(Entity, Building)> = read
+        .query::<&Building>()
+        .iter()
+        .map(|(e, b)| (e, *b))
+        .collect();
+    let plain_units: Vec<Unit> = units.iter().map(|(_, u)| *u).collect();
+    let plain_buildings: Vec<Building> = buildings.iter().map(|(_, b)| *b).collect();
+    let (used, cap) = sim::food(&plain_units, &plain_buildings, local);
+    let selected = &read.resource::<Selection>().units;
+    let unit_of = |e: Entity| units.iter().find(|(o, _)| *o == e).map(|(_, u)| *u);
+    let building_of = |e: Entity| buildings.iter().find(|(o, _)| *o == e).map(|(_, b)| *b);
+
+    let mut line = String::new();
+    for (name, n) in [
+        ("GOLD ", seat.gold),
+        ("  LUMBER ", seat.lumber),
+        ("  FOOD ", used),
+    ] {
+        line.push_str(name);
+        number(&mut line, n);
+    }
+    line.push('/');
+    number(&mut line, cap);
+    for (name, n) in [
+        ("  W", seat.weapons),
+        (" A", seat.armor),
+        ("  P", local.0 + 1),
+    ] {
+        line.push_str(name);
+        number(&mut line, u32::from(n));
+    }
     let size = (top - 10.0).min(w / line.len() as f32 / 0.8).max(6.0);
     text(
         view,
@@ -455,25 +494,43 @@ fn hud(
     );
 
     let faction = seat.faction;
-    let slots = Context::of(&units, &buildings, local).slots(control.armed);
+    let slots = Context::of(selected, unit_of, building_of).slots(control.armed);
     let narrow = layout.slots[0].w < 70;
     let mut i = 0;
-    let mut button = |view: &mut ViewTick, area: crate::controls::Area, label: &str, lit: bool| {
-        let fill = if lit { ARMED } else { BUTTON };
-        let (x, y, bw, bh) = (area.x as f32, area.y as f32, area.w as f32, area.h as f32);
-        panel(view, &format!("button{i}"), x, y, bw, bh, fill, L_HUD + 1);
-        let size = (bh * 0.4).min(bw * 0.9 / (label.len().max(1) as f32 * 0.75));
-        text(
-            view,
-            &format!("label{i}"),
-            label,
-            x + bw / 2.0,
-            y + bh / 2.0 + size * 0.4,
-            size,
-            Alignment::Center,
-        );
-        i += 1;
-    };
+    let mut button =
+        |view: &mut ViewTick, area: crate::controls::Area, label: &str, cost: &str, lit: bool| {
+            let fill = if lit { ARMED } else { BUTTON };
+            let (x, y, bw, bh) = (area.x as f32, area.y as f32, area.w as f32, area.h as f32);
+            let (px, py) = at(x + bw / 2.0, y + bh / 2.0);
+            view.instance(&(2000 + i * 3))
+                .look(
+                    Shape::rounded_box(Vec2::new(bw / 2.0 / s, bh / 2.0 / s), 0.0, fill)
+                        .layer(L_HUD + 1),
+                )
+                .look(place(px, py));
+            let size = (bh * 0.4).min(bw * 0.9 / (label.len().max(1) as f32 * 0.75));
+            let lift = if cost.is_empty() { 0.4 } else { 0.0 };
+            let (lx, ly) = at(x + bw / 2.0, y + bh / 2.0 + size * lift);
+            view.instance(&(2001 + i * 3))
+                .look(
+                    Text::new(label, size / s, INK)
+                        .alignment(Alignment::Center)
+                        .layer(L_HUD + 3),
+                )
+                .look(place(lx, ly));
+            if !cost.is_empty() {
+                let small = (bh * 0.26).min(bw * 0.95 / (cost.len() as f32 * 0.75));
+                let (cx, cy) = at(x + bw / 2.0, y + bh - 4.0);
+                view.instance(&(2002 + i * 3))
+                    .look(
+                        Text::new(cost, small / s, GOLD)
+                            .alignment(Alignment::Center)
+                            .layer(L_HUD + 3),
+                    )
+                    .look(place(cx, cy));
+            }
+            i += 1;
+        };
     for (area, id) in layout.slots.iter().zip(slots) {
         let Some(id) = id else { continue };
         let lit = matches!(
@@ -482,7 +539,30 @@ fn hud(
                 | (ButtonId::Harvest, Armed::Harvest)
                 | (ButtonId::Attack, Armed::Attack)
         ) || matches!((id, control.armed), (ButtonId::Place(a), Armed::Place { kind }) if a == kind);
-        button(view, *area, label(id, faction, narrow), lit);
+        let mut cost = String::new();
+        let price = match id {
+            ButtonId::Place(kind) => Some(kind.cost()),
+            ButtonId::Train(unit) => Some(unit.stats().cost),
+            ButtonId::Research(upgrade) => {
+                let next = level(&seat, upgrade) + 1;
+                if next > Upgrade::MAX {
+                    cost.push_str("MAX");
+                    None
+                } else {
+                    let (g, l, _) = upgrade.cost(next);
+                    Some((g, l))
+                }
+            }
+            _ => None,
+        };
+        if let Some((g, l)) = price {
+            number(&mut cost, g);
+            if l > 0 {
+                cost.push('/');
+                number(&mut cost, l);
+            }
+        }
+        button(view, *area, label(id, faction, narrow), &cost, lit);
     }
     for (area, dir) in layout.pads {
         let label = match dir {
@@ -491,28 +571,38 @@ fn hud(
             [0, 1] => "v",
             _ => ">",
         };
-        button(view, area, label, control.pan == dir);
+        button(view, area, label, "", control.pan == dir);
     }
 
-    let mine: Vec<Unit> = units
-        .iter()
-        .filter(|u| u.owner == local && u.selected)
-        .copied()
-        .collect();
-    let status = match mine.as_slice() {
-        _ if matches!(control.armed, Armed::Place { .. }) => "TAP WHERE TO BUILD".to_string(),
+    let mine: Vec<Unit> = selected.iter().filter_map(|&e| unit_of(e)).collect();
+    let mut status = String::new();
+    match mine.as_slice() {
+        _ if matches!(control.armed, Armed::Place { .. }) => status.push_str("TAP WHERE TO BUILD"),
         [] if control.armed != Armed::None && control.armed != Armed::Menu => {
-            "TAP A TILE".to_string()
+            status.push_str("TAP A TILE")
         }
-        [] => buildings
-            .iter()
-            .find(|b| b.owner == local && b.selected)
-            .map(|b| match b.training {
-                Some(t) => format!("TRAINING {}", unit_name(t.unit, faction)),
-                None if !b.built() => "UNDER CONSTRUCTION".to_string(),
-                None => format!("HP {}/{}", b.hp, b.kind.hp()),
-            })
-            .unwrap_or_default(),
+        [] => {
+            if let Some(b) = selected.iter().find_map(|&e| building_of(e)) {
+                match b.training.map(|t| t.job) {
+                    Some(Job::Unit { kind }) => {
+                        status.push_str("TRAINING ");
+                        status.push_str(unit_name(kind, faction));
+                    }
+                    Some(Job::Research { upgrade }) => {
+                        status.push_str("RESEARCHING ");
+                        status.push_str(upgrade_name(upgrade));
+                    }
+                    None if !b.built() => status.push_str("UNDER CONSTRUCTION"),
+                    None => {
+                        status.push_str(building_name(b.kind, false));
+                        status.push_str("  HP ");
+                        number(&mut status, u32::from(b.hp));
+                        status.push('/');
+                        number(&mut status, u32::from(b.kind.hp()));
+                    }
+                }
+            }
+        }
         [one] => {
             let doing = match (one.task, one.cargo) {
                 (Task::Idle, _) => "IDLE",
@@ -525,10 +615,17 @@ fn hud(
                 (Task::Return { .. }, Cargo::Gold) => "CARRYING GOLD",
                 (Task::Return { .. }, _) => "CARRYING LUMBER",
             };
-            format!("{}  HP {}  {}", unit_name(one.kind, faction), one.hp, doing)
+            status.push_str(unit_name(one.kind, faction));
+            status.push_str("  HP ");
+            number(&mut status, u32::from(one.hp));
+            status.push_str("  ");
+            status.push_str(doing);
         }
-        many => format!("{} UNITS", many.len()),
-    };
+        many => {
+            number(&mut status, many.len() as u32);
+            status.push_str(" UNITS");
+        }
+    }
     let size = 12.0_f32.min(w / 30.0).max(7.0);
     text(
         view,
@@ -581,6 +678,23 @@ fn hud(
     }
 }
 
+/// Appends a number's decimal digits, without the formatting machinery.
+fn number(out: &mut String, n: u32) {
+    let mut digits = [0u8; 10];
+    let (mut n, mut len) = (n, 0);
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &d in digits[..len].iter().rev() {
+        out.push(char::from(d));
+    }
+}
+
 fn label(id: ButtonId, faction: Faction, narrow: bool) -> &'static str {
     match (id, narrow) {
         (ButtonId::Move, _) => "MOVE",
@@ -594,21 +708,38 @@ fn label(id: ButtonId, faction: Faction, narrow: bool) -> &'static str {
         (ButtonId::Menu, _) => "BUILD",
         (ButtonId::Cancel, true) => "BACK",
         (ButtonId::Cancel, false) => "CANCEL",
-        (ButtonId::Place(BuildingKind::Farm), _) => "FARM",
-        (ButtonId::Place(BuildingKind::Barracks), true) => "BARR",
-        (ButtonId::Place(BuildingKind::Barracks), false) => "BARRACKS",
-        (ButtonId::Place(_), _) => "MILL",
+        (ButtonId::Place(kind), narrow) => building_name(kind, narrow),
         (ButtonId::Train(unit), _) => unit_name(unit, faction),
+        (ButtonId::Research(upgrade), _) => upgrade_name(upgrade),
+    }
+}
+
+fn building_name(kind: BuildingKind, narrow: bool) -> &'static str {
+    match (kind, narrow) {
+        (BuildingKind::Hall, _) => "HALL",
+        (BuildingKind::Farm, _) => "FARM",
+        (BuildingKind::Barracks, true) => "BARR",
+        (BuildingKind::Barracks, false) => "BARRACKS",
+        (BuildingKind::LumberMill, _) => "MILL",
+        (BuildingKind::Blacksmith, _) => "SMITH",
+        (BuildingKind::Tower, _) => "TOWER",
+    }
+}
+
+fn upgrade_name(upgrade: Upgrade) -> &'static str {
+    match upgrade {
+        Upgrade::Weapons => "WEAPON",
+        Upgrade::Armor => "ARMOR",
     }
 }
 
 fn unit_name(unit: UnitKind, faction: Faction) -> &'static str {
     match (unit, faction) {
-        (UnitKind::Worker, Faction::Orc) => "PEON",
-        (UnitKind::Worker, Faction::Human) => "PEASANT",
-        (UnitKind::Melee, Faction::Orc) => "GRUNT",
-        (UnitKind::Melee, Faction::Human) => "FOOTMAN",
-        (UnitKind::Ranged, Faction::Orc) => "SPEAR",
-        (UnitKind::Ranged, Faction::Human) => "ARCHER",
+        (UnitKind::Worker, Faction::Ember) => "DIGGER",
+        (UnitKind::Worker, Faction::Tide) => "PORTER",
+        (UnitKind::Melee, Faction::Ember) => "BRUTE",
+        (UnitKind::Melee, Faction::Tide) => "WARDEN",
+        (UnitKind::Ranged, Faction::Ember) => "SPEAR",
+        (UnitKind::Ranged, Faction::Tide) => "ARCHER",
     }
 }
