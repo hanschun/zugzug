@@ -499,13 +499,13 @@ pub fn drive() -> Scenario {
     )
     .step(harvest(4, 13))
     .step(Step::advance(700))
-    .expect(pin(0x9e9b_e065_a7ae_d276, 0))
+    .expect(pin(0xcfa5_a480_98e5_8637, 0))
     .step(harvest(10, 18))
     .step(Step::advance(900))
-    .expect(pin(0x47f3_0835_dcdb_18be, 0))
+    .expect(pin(0x0166_d187_ebab_8497, 0))
     .step(move_to(9, 10))
     .step(Step::advance(500))
-    .expect(pin(0x1332_4aea_9256_7301, 0))
+    .expect(pin(0x3d9c_8d40_e298_39ed, 0))
     .step(order(
         &DIGGERS,
         Command::Build {
@@ -514,11 +514,11 @@ pub fn drive() -> Scenario {
         },
     ))
     .step(Step::advance(500))
-    .expect(pin(0x0891_59b0_ccf3_41e0, 0))
+    .expect(pin(0xda74_1f57_c1c7_7943, 0))
     .step(Step::advance(4000))
-    .expect(pin(0x203c_c244_7f3c_d070, 0))
+    .expect(pin(0x4fdd_8858_c357_3c86, 0))
     .step(Step::advance(5400))
-    .expect(pin(0x14d7_3969_f069_3d78, 0))
+    .expect(pin(0x3d3c_2ebc_a3b2_5eb4, 0))
 }
 
 #[test]

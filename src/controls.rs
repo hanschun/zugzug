@@ -272,6 +272,7 @@ pub fn setup(world: &mut World, local: PlayerId) {
     }
     world.insert_resource(controls);
     world.insert_resource(Selection::default());
+    world.insert_resource(crate::draw::Effects::default());
 }
 
 fn clamp_camera(at: [i32; 2]) -> [i32; 2] {

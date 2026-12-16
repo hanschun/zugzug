@@ -41,7 +41,7 @@ pub struct Args {
 
 components! {
     saved: [Unit, Building],
-    resources: [Terrain, Fog, Players, controls::Controls, controls::Selection],
+    resources: [Terrain, Fog, Players, controls::Controls, controls::Selection, draw::Effects],
 }
 
 pub struct TheGame;
@@ -108,6 +108,7 @@ impl Game for TheGame {
             sim::command(world, order);
         }
         sim::advance(world);
+        draw::remember(world);
         let ticks = world.resource::<Players>().ticks;
         if args.online && ticks.is_multiple_of(HASH_EVERY) {
             world.emit(

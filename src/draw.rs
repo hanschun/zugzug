@@ -78,6 +78,73 @@ fn vary(i: usize) -> u32 {
     (i as u32).wrapping_mul(2_654_435_761) >> 24
 }
 
+/// What the drawing remembers between ticks, on this machine only and outside the
+/// match checksum: each unit's last hit points and place (for a hit flash, and a
+/// puff where it fell), the puffs still fading, and a frame count for the water.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Data)]
+pub struct Effects {
+    #[data(owned)]
+    hits: Vec<Hit>,
+    #[data(owned)]
+    puffs: Vec<Puff>,
+    frame: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Data)]
+struct Hit {
+    entity: Entity,
+    hp: u16,
+    at: [i32; 2],
+    flash: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Data)]
+struct Puff {
+    at: [i32; 2],
+    age: u8,
+}
+
+const FLASH: u8 = 8;
+const PUFF: u8 = 30;
+
+/// After each tick: flashes for units that lost hit points, puffs for units gone.
+pub fn remember(world: &mut World) {
+    let units = sim::units(world);
+    let was = world.resource::<Effects>().clone();
+    let mut fx = Effects {
+        hits: Vec::with_capacity(units.len()),
+        puffs: was
+            .puffs
+            .iter()
+            .filter(|p| p.age + 1 < PUFF)
+            .map(|p| Puff {
+                age: p.age + 1,
+                ..*p
+            })
+            .collect(),
+        frame: was.frame.wrapping_add(1),
+    };
+    for h in &was.hits {
+        if !units.iter().any(|(e, _)| *e == h.entity) {
+            fx.puffs.push(Puff { at: h.at, age: 0 });
+        }
+    }
+    for &(entity, u) in &units {
+        let flash = match was.hits.iter().find(|h| h.entity == entity) {
+            Some(h) if u.hp < h.hp => FLASH,
+            Some(h) => h.flash.saturating_sub(1),
+            None => 0,
+        };
+        fx.hits.push(Hit {
+            entity,
+            hp: u.hp,
+            at: u.at,
+            flash,
+        });
+    }
+    world.insert_resource(fx);
+}
+
 const SHADOW: [u8; 4] = [0, 0, 0, 70];
 const SAND: [u8; 4] = [190, 170, 110, 255];
 const WOOD: [u8; 4] = [110, 72, 38, 255];
@@ -414,6 +481,24 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             _ => Shape::circle(0.22, fill),
         };
         put(out, 1, body.outline(0.05, edge).layer(L_UNIT), x, y - 0.04);
+        let flash = out
+            .resource::<Effects>(read)
+            .hits
+            .iter()
+            .find(|h| h.entity == entity)
+            .map_or(0, |h| h.flash);
+        if flash > 0 {
+            let a = 40 + flash * 22;
+            put(
+                out,
+                10,
+                Shape::circle(0.3, [255, 255, 255, a])
+                    .blend(Blend::Alpha)
+                    .layer(L_UNIT + 4),
+                x,
+                y + 0.04,
+            );
+        }
         let skin = match faction {
             Faction::Ember => [140, 176, 96, 255],
             Faction::Tide => [236, 204, 166, 255],
@@ -649,6 +734,40 @@ fn fog(
         (x0.floor() as i32 - 1).max(0)..=(x1.ceil() as i32).min(i32::from(terrain.width) - 1);
     let rows = ((-y0).floor() as i32 - 1).max(0)
         ..=((-y1).ceil() as i32).min(i32::from(terrain.height) - 1);
+    let fx = read.resource::<Effects>();
+    for (i, p) in fx.puffs.iter().enumerate() {
+        if fog.get(&terrain, local, TilePos::containing(p.at)) != FogState::Visible {
+            continue;
+        }
+        let (x, y) = world(p.at);
+        let grow = f32::from(p.age) / f32::from(PUFF);
+        let a = (180.0 * (1.0 - grow)) as u8;
+        view.instance(&(900_000 + i as u32))
+            .look(
+                Shape::circle(0.2 + 0.35 * grow, [200, 196, 186, a])
+                    .blend(Blend::Alpha)
+                    .layer(L_MARK + 3),
+            )
+            .look(place(x, y + 0.4 * grow));
+    }
+    for ty in rows.clone() {
+        for tx in cols.clone() {
+            let t = TilePos::new(tx as i16, ty as i16);
+            if terrain.get(t).is_some_and(|k| k.kind == TileKind::Water) {
+                // A glint drifts over each water tile, out of step with its neighbours.
+                let phase = (fx.frame + (tx * 13 + ty * 7) as u32) % 90;
+                let a = if phase < 45 { phase } else { 90 - phase } as u8 * 2;
+                let (x, y) = tile_centre(t);
+                view.instance(&(800_000 + ty as u32 * 1024 + tx as u32))
+                    .look(
+                        Shape::arc(0.2, 0.03, 0.6, 2.5, [220, 240, 255, a])
+                            .blend(Blend::Alpha)
+                            .layer(L_DETAIL + 4),
+                    )
+                    .look(place(x - 0.1 + f32::from(phase as u8) * 0.003, y - 0.15));
+            }
+        }
+    }
     for ty in rows {
         for tx in cols.clone() {
             let t = TilePos::new(tx as i16, ty as i16);
