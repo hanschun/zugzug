@@ -48,6 +48,16 @@ const BUILD_ORDER: [BuildingKind; 4] = [
     BuildingKind::Tower,
 ];
 
+/// Takes the cost from the budget if it covers it all.
+fn take(budget: &mut (u32, u32), cost: (u32, u32)) -> bool {
+    let ok = budget.0 >= cost.0 && budget.1 >= cost.1;
+    if ok {
+        budget.0 -= cost.0;
+        budget.1 -= cost.1;
+    }
+    ok
+}
+
 /// This tick's orders for a seat the computer plays; none on other ticks.
 pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
     let players = *world.resource::<Players>();
@@ -59,71 +69,56 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
     let plan = plan(seat.ai);
     let all_units = units(world);
     let all_buildings = buildings(world);
-    let plain: Vec<Building> = all_buildings.iter().map(|(_, b)| *b).collect();
-    let mine: Vec<(Entity, Unit)> = all_units
-        .iter()
-        .copied()
-        .filter(|(_, u)| u.owner == player)
-        .collect();
-    let ours: Vec<(Entity, Building)> = all_buildings
-        .iter()
-        .copied()
-        .filter(|(_, b)| b.owner == player)
-        .collect();
-    let Some(&(hall_entity, hall)) = ours
-        .iter()
-        .find(|(_, b)| b.kind == BuildingKind::Hall && b.built())
+    let ours = || all_buildings.iter().filter(|(_, b)| b.owner == player);
+    let workers = || {
+        all_units
+            .iter()
+            .filter(|(_, u)| u.owner == player && u.kind == UnitKind::Worker)
+    };
+    let Some(&(hall_entity, hall)) =
+        ours().find(|(_, b)| b.kind == BuildingKind::Hall && b.built())
     else {
         return Vec::new();
     };
     let grid = grid(world);
     let mut budget = (seat.gold, seat.lumber);
-    let afford = |budget: (u32, u32), cost: (u32, u32)| budget.0 >= cost.0 && budget.1 >= cost.1;
-    let spend = |budget: &mut (u32, u32), cost: (u32, u32)| {
-        budget.0 -= cost.0;
-        budget.1 -= cost.1;
-    };
-    let plain_units: Vec<Unit> = all_units.iter().map(|(_, u)| *u).collect();
-    let (mut used, cap) = food(&plain_units, &plain, player);
+    let (mut used, cap) = food(&all_units, &all_buildings, player);
     let mut orders = Vec::new();
-    let order = |units: Vec<Entity>, command| Order {
-        player,
-        units,
-        command,
+    let mut order = |units: Vec<Entity>, command| {
+        orders.push(Order {
+            player,
+            units,
+            command,
+        })
     };
-    let workers: Vec<(Entity, Unit)> = mine
-        .iter()
-        .copied()
-        .filter(|(_, u)| u.kind == UnitKind::Worker)
-        .collect();
 
     // Build: a farm when food is short, else the next of the build order.
-    let pending = ours.iter().any(|(_, b)| !b.built());
-    let has = |kind: BuildingKind| ours.iter().any(|(_, b)| b.kind == kind);
+    let pending = ours().any(|(_, b)| !b.built());
     let want = if cap.saturating_sub(used) <= 1 {
         Some(BuildingKind::Farm)
     } else {
-        BUILD_ORDER.into_iter().find(|&k| !has(k))
+        BUILD_ORDER
+            .into_iter()
+            .find(|&k| !ours().any(|(_, b)| b.kind == k))
     };
     let mut saving = false;
     let mut builder = None;
     if let (Some(kind), false) = (want, pending) {
-        let ready = kind.needs().is_none_or(|n| has_built(&plain, player, n));
-        if ready && afford(budget, kind.cost()) {
-            let free = workers
-                .iter()
+        let ready = kind
+            .needs()
+            .is_none_or(|n| has_built(&all_buildings, player, n));
+        let cost = kind.cost();
+        if ready && budget.0 >= cost.0 && budget.1 >= cost.1 {
+            let free = workers()
                 .find(|(_, u)| matches!(u.task, Task::Harvest { .. }) && u.cargo == Cargo::Empty)
-                .or_else(|| {
-                    workers
-                        .iter()
-                        .find(|(_, u)| !matches!(u.task, Task::Build { .. }))
-                });
+                .or_else(|| workers().find(|(_, u)| !matches!(u.task, Task::Build { .. })));
             if let Some(&(worker, _)) = free {
                 let terrain = world.resource::<Terrain>();
-                if let Some(origin) = spot(&terrain, &plain, &all_units, worker, kind, &hall) {
-                    spend(&mut budget, kind.cost());
+                if let Some(tile) = spot(&terrain, &all_buildings, &all_units, worker, kind, &hall)
+                {
+                    take(&mut budget, cost);
                     builder = Some(worker);
-                    orders.push(order(vec![worker], Command::Build { kind, tile: origin }));
+                    order(vec![worker], Command::Build { kind, tile });
                 }
             }
         } else {
@@ -132,27 +127,27 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
     }
 
     // Workers: train to the cap at the hall.
-    let in_training = ours
-        .iter()
+    let in_training = ours()
         .filter(|(_, b)| b.training.and_then(|t| t.unit()) == Some(UnitKind::Worker))
         .count();
-    let worker_cost = UnitKind::Worker.stats().cost;
-    let short = workers.len() + in_training < plan.workers;
-    if short && hall.training.is_none() && used < cap && afford(budget, worker_cost) {
-        spend(&mut budget, worker_cost);
+    let count = workers().count();
+    if count + in_training < plan.workers
+        && hall.training.is_none()
+        && used < cap
+        && take(&mut budget, UnitKind::Worker.stats().cost)
+    {
         used += 1;
-        orders.push(order(
+        order(
             vec![hall_entity],
             Command::Train {
                 unit: UnitKind::Worker,
             },
-        ));
+        );
     }
 
     // Gathering: idle workers bank what they carry, else harvest, a third on lumber.
     let terrain = world.resource::<Terrain>();
-    let on_lumber = workers
-        .iter()
+    let on_lumber = workers()
         .filter(|(_, u)| match u.task {
             Task::Harvest { target }
             | Task::Return {
@@ -163,9 +158,9 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
             _ => false,
         })
         .count();
-    let mut lumber_left = workers.len().div_ceil(3).saturating_sub(on_lumber);
+    let mut lumber_left = count.div_ceil(3).saturating_sub(on_lumber);
     let (mut to_gold, mut to_lumber, mut to_bank) = (Vec::new(), Vec::new(), Vec::new());
-    for &(e, u) in &workers {
+    for &(e, u) in workers() {
         if u.task != Task::Idle || Some(e) == builder {
             continue;
         }
@@ -183,31 +178,29 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
     let lumber_at = nearest_tile(&terrain, &grid, centre, TileKind::Forest);
     drop(terrain);
     if !to_bank.is_empty() {
-        orders.push(order(to_bank, Command::ReturnCargo));
+        order(to_bank, Command::ReturnCargo);
     }
     for (group, target) in [(to_gold, gold_at), (to_lumber, lumber_at)] {
         if let (false, Some(tile)) = (group.is_empty(), target) {
-            orders.push(order(group, Command::Harvest { tile }));
+            order(group, Command::Harvest { tile });
         }
     }
 
     // The army: barracks train while nothing is being saved for.
-    let mill = has_built(&plain, player, BuildingKind::LumberMill);
-    for &(e, b) in &ours {
+    let mill = has_built(&all_buildings, player, BuildingKind::LumberMill);
+    for &(e, b) in ours() {
         let idle = b.built() && b.training.is_none();
         if b.kind != BuildingKind::Barracks || !idle || saving || used >= cap {
             continue;
         }
-        let ranged = mill && world.roll(e, "zz.ai.unit") % 5 < 2;
-        let unit = if ranged {
+        let unit = if mill && world.roll(e, "zz.ai.unit") % 5 < 2 {
             UnitKind::Ranged
         } else {
             UnitKind::Melee
         };
-        if afford(budget, unit.stats().cost) {
-            spend(&mut budget, unit.stats().cost);
+        if take(&mut budget, unit.stats().cost) {
             used += 1;
-            orders.push(order(vec![e], Command::Train { unit }));
+            order(vec![e], Command::Train { unit });
         }
     }
 
@@ -218,22 +211,20 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
         } else {
             Upgrade::Armor
         };
-        let smith = ours
-            .iter()
+        let smith = ours()
             .find(|(_, b)| b.kind == BuildingKind::Blacksmith && b.built() && b.training.is_none());
         if let (Some(&(e, _)), Some(level)) = (smith, next_level(world, player, upgrade)) {
             let (gold, lumber, _) = upgrade.cost(level);
-            if afford(budget, (gold, lumber)) {
-                spend(&mut budget, (gold, lumber));
-                orders.push(order(vec![e], Command::Research { upgrade }));
+            if take(&mut budget, (gold, lumber)) {
+                order(vec![e], Command::Research { upgrade });
             }
         }
     }
 
     // A wave: the idle army attack-moves to the nearest enemy building.
-    let home: Vec<Entity> = mine
+    let home: Vec<Entity> = all_units
         .iter()
-        .filter(|(_, u)| u.kind.fights() && u.task == Task::Idle)
+        .filter(|(_, u)| u.owner == player && u.kind.fights() && u.task == Task::Idle)
         .map(|(e, _)| *e)
         .collect();
     if players.ticks >= plan.first_wave && home.len() >= plan.wave {
@@ -243,7 +234,7 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
             .min_by_key(|(e, b)| (distance2(b.centre(), hall.centre()), *e));
         if let Some((_, b)) = target {
             if let Some(tile) = beside(&grid, b.rect(), hall.centre()) {
-                orders.push(order(home, Command::Attack { tile }));
+                order(home, Command::Attack { tile });
             }
         }
     }
@@ -287,7 +278,7 @@ fn beside(grid: &Grid, rect: Rect, near: [i32; 2]) -> Option<TilePos> {
 /// may stand with a ring of open grass all round, so no path is closed.
 fn spot(
     terrain: &Terrain,
-    buildings: &[Building],
+    buildings: &[(Entity, Building)],
     units: &[(Entity, Unit)],
     builder: Entity,
     kind: BuildingKind,
@@ -316,7 +307,7 @@ fn spot(
                 .flat_map(|y| (ring.x..ring.x + ring.w).map(move |x| TilePos::new(x, y)))
                 .all(|t| {
                     terrain.get(t).is_some_and(Tile::walkable)
-                        && buildings.iter().all(|b| !b.rect().contains(t))
+                        && buildings.iter().all(|(_, b)| !b.rect().contains(t))
                 });
             if clear {
                 best = Some((d, origin));

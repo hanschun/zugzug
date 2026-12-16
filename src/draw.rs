@@ -329,7 +329,11 @@ fn ghost(read: &Read, view: &mut ViewTick, control: Control) {
     };
     let origin = sim::origin_at(kind, TilePos::containing(control.hover));
     let units: Vec<_> = read.query::<&Unit>().iter().map(|(e, u)| (e, *u)).collect();
-    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    let buildings: Vec<_> = read
+        .query::<&Building>()
+        .iter()
+        .map(|(e, b)| (e, *b))
+        .collect();
     let terrain = read.resource::<Terrain>();
     let selected = &read.resource::<Selection>().units;
     let ok = sim::can_place(&terrain, &buildings, &units, selected, kind, origin);
@@ -456,9 +460,7 @@ fn hud(
         .iter()
         .map(|(e, b)| (e, *b))
         .collect();
-    let plain_units: Vec<Unit> = units.iter().map(|(_, u)| *u).collect();
-    let plain_buildings: Vec<Building> = buildings.iter().map(|(_, b)| *b).collect();
-    let (used, cap) = sim::food(&plain_units, &plain_buildings, local);
+    let (used, cap) = sim::food(&units, &buildings, local);
     let selected = &read.resource::<Selection>().units;
     let unit_of = |e: Entity| units.iter().find(|(o, _)| *o == e).map(|(_, u)| *u);
     let building_of = |e: Entity| buildings.iter().find(|(o, _)| *o == e).map(|(_, b)| *b);

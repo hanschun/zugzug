@@ -566,8 +566,12 @@ fn tower_built(read: &Read) -> ConditionValue {
 }
 
 fn food(read: &Read) -> (u32, u32) {
-    let units: Vec<Unit> = read.query::<&Unit>().iter().map(|(_, u)| *u).collect();
-    let buildings: Vec<Building> = read.query::<&Building>().iter().map(|(_, b)| *b).collect();
+    let units: Vec<_> = read.query::<&Unit>().iter().map(|(e, u)| (e, *u)).collect();
+    let buildings: Vec<_> = read
+        .query::<&Building>()
+        .iter()
+        .map(|(e, b)| (e, *b))
+        .collect();
     zugzug::sim::food(&units, &buildings, SEAT)
 }
 

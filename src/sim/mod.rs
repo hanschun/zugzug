@@ -214,10 +214,14 @@ impl Fog {
 }
 
 /// Food in use (units and units in training) and food available for a seat.
-pub fn food(units: &[Unit], buildings: &[Building], player: PlayerId) -> (u32, u32) {
-    let mut used = units.iter().filter(|u| u.owner == player).count() as u32;
+pub fn food(
+    units: &[(Entity, Unit)],
+    buildings: &[(Entity, Building)],
+    player: PlayerId,
+) -> (u32, u32) {
+    let mut used = units.iter().filter(|(_, u)| u.owner == player).count() as u32;
     let mut cap = 0;
-    for b in buildings.iter().filter(|b| b.owner == player) {
+    for (_, b) in buildings.iter().filter(|(_, b)| b.owner == player) {
         used += u32::from(b.training.is_some_and(|t| t.unit().is_some()));
         if b.built() {
             cap += b.kind.food();
@@ -230,7 +234,7 @@ pub fn food(units: &[Unit], buildings: &[Building], player: PlayerId) -> (u32, u
 /// all grass, on the map, under no building and no unit but the `builders`.
 pub fn can_place(
     terrain: &Terrain,
-    buildings: &[Building],
+    buildings: &[(Entity, Building)],
     units: &[(Entity, Unit)],
     builders: &[Entity],
     kind: BuildingKind,
@@ -253,7 +257,7 @@ pub fn can_place(
             || rect.y >= r.y + r.h
     };
     ground
-        && buildings.iter().all(|b| clear_of(b.rect()))
+        && buildings.iter().all(|(_, b)| clear_of(b.rect()))
         && units
             .iter()
             .all(|(e, u)| builders.contains(e) || !rect.contains(u.step))
@@ -474,10 +478,10 @@ fn smart(world: &World, player: PlayerId, tile: TilePos) -> Task {
 }
 
 /// Whether the seat has a finished building of the kind.
-pub fn has_built(buildings: &[Building], player: PlayerId, kind: BuildingKind) -> bool {
+pub fn has_built(buildings: &[(Entity, Building)], player: PlayerId, kind: BuildingKind) -> bool {
     buildings
         .iter()
-        .any(|b| b.owner == player && b.kind == kind && b.built())
+        .any(|(_, b)| b.owner == player && b.kind == kind && b.built())
 }
 
 /// Lays a foundation where it may stand, its prerequisite stands and the seat
@@ -485,7 +489,7 @@ pub fn has_built(buildings: &[Building], player: PlayerId, kind: BuildingKind) -
 fn build(world: &mut World, order: &Order, kind: BuildingKind, origin: TilePos) {
     let player = order.player;
     let all_units = units(world);
-    let all_buildings: Vec<Building> = buildings(world).into_iter().map(|(_, b)| b).collect();
+    let all_buildings = buildings(world);
     let workers: Vec<Entity> = actors(world, order)
         .into_iter()
         .filter(|(_, u)| u.kind == UnitKind::Worker)
@@ -530,8 +534,8 @@ fn pay(world: &World, player: PlayerId, (gold, lumber): (u32, u32)) -> bool {
 /// the seat has food for it (and a lumber mill for ranged units) and can pay.
 fn train(world: &mut World, order: &Order, unit: UnitKind) {
     let player = order.player;
-    let all_units: Vec<Unit> = units(world).into_iter().map(|(_, u)| u).collect();
-    let plain: Vec<Building> = buildings(world).into_iter().map(|(_, b)| b).collect();
+    let all_units = units(world);
+    let plain = buildings(world);
     let Some((entity, _)) = sites(world, order)
         .into_iter()
         .find(|(_, b)| b.training.is_none() && b.kind.trains(unit))
