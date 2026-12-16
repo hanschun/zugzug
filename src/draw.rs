@@ -59,35 +59,135 @@ fn faction_colour(faction: Faction) -> ([u8; 4], [u8; 4]) {
     }
 }
 
+/// One look at a point: every shape below goes through here.
+fn put(out: &mut Out<'_>, key: u32, shape: Shape, x: f32, y: f32) {
+    out.instance(&key).look(shape).look(place(x, y));
+}
+
+fn putg(out: &mut GlobalOut<'_>, key: u32, shape: Shape, x: f32, y: f32) {
+    out.instance(&key).look(shape).look(place(x, y));
+}
+
+fn shade(c: [u8; 4], d: i16) -> [u8; 4] {
+    let f = |v: u8| (i16::from(v) + d).clamp(0, 255) as u8;
+    [f(c[0]), f(c[1]), f(c[2]), c[3]]
+}
+
+/// A tile's fixed look variation, from its index alone.
+fn vary(i: usize) -> u32 {
+    (i as u32).wrapping_mul(2_654_435_761) >> 24
+}
+
+const SHADOW: [u8; 4] = [0, 0, 0, 70];
+const SAND: [u8; 4] = [190, 170, 110, 255];
+const WOOD: [u8; 4] = [110, 72, 38, 255];
+const STEEL: [u8; 4] = [200, 206, 214, 255];
+
 pub fn present(read: &Read, present: &mut Present, _: &Settings) {
     let local = read.resource::<Controls>().local;
     present.global(|out| {
         let terrain = out.resource::<Terrain>(read);
         let (w, h) = (f32::from(terrain.width), f32::from(terrain.height));
-        out.instance("ground")
-            .look(Shape::rounded_box(Vec2::new(w / 2.0, h / 2.0), 0.0, GRASS).layer(L_GROUND))
-            .look(place(w / 2.0, -h / 2.0));
+        putg(
+            out,
+            0,
+            Shape::rounded_box(Vec2::new(w / 2.0, h / 2.0), 0.0, GRASS).layer(L_GROUND),
+            w / 2.0,
+            -h / 2.0,
+        );
+        let tw = terrain.width as usize;
+        let kind_at = |x: i16, y: i16| terrain.get(TilePos::new(x, y)).map(|t| t.kind);
         for (i, tile) in terrain.tiles.iter().enumerate() {
-            let t = TilePos::new(
-                (i % terrain.width as usize) as i16,
-                (i / terrain.width as usize) as i16,
-            );
+            let t = TilePos::new((i % tw) as i16, (i / tw) as i16);
             let (x, y) = tile_centre(t);
-            let key = i as u32 * 2;
-            let (base, detail) = match tile.kind {
-                TileKind::Grass => continue,
-                TileKind::Forest => (FOREST, Some(Shape::circle(0.36, CANOPY))),
-                TileKind::GoldMine => (MINE, Some(Shape::circle(0.22, GOLD))),
-                TileKind::Water => (WATER, None),
-                TileKind::Rock => (ROCK, None),
-            };
-            out.instance(&key)
-                .look(Shape::rounded_box(Vec2::splat(0.5), 0.0, base).layer(L_TERRAIN))
-                .look(place(x, y));
-            if let Some(detail) = detail {
-                out.instance(&(key + 1))
-                    .look(detail.layer(L_DETAIL))
-                    .look(place(x, y));
+            let v = vary(i);
+            let o = (v % 7) as f32 * 0.03 - 0.09;
+            let key = 8 + i as u32 * 8;
+            let square = |c| Shape::rounded_box(Vec2::splat(0.5), 0.0, c).layer(L_TERRAIN);
+            match tile.kind {
+                TileKind::Grass => {
+                    if !v.is_multiple_of(3) {
+                        putg(out, key, square(shade(GRASS, (v % 3) as i16 * 2 - 2)), x, y);
+                    }
+                    if v.is_multiple_of(4) {
+                        let tuft = Shape::line(Vec2::new(0.05, 0.14), 0.035, shade(GRASS, 30));
+                        putg(out, key + 1, tuft.layer(L_DETAIL), x + o, y - 0.1);
+                        let tuft = Shape::line(Vec2::new(-0.05, 0.12), 0.035, shade(GRASS, 22));
+                        putg(out, key + 2, tuft.layer(L_DETAIL), x + o + 0.08, y - 0.12);
+                    }
+                }
+                TileKind::Forest => {
+                    putg(out, key, square(FOREST), x, y);
+                    let trunk = Shape::rounded_box(Vec2::new(0.05, 0.12), 0.02, WOOD);
+                    putg(out, key + 1, trunk.layer(L_DETAIL), x + o, y - 0.18);
+                    putg(
+                        out,
+                        key + 2,
+                        Shape::circle(0.3, CANOPY).layer(L_DETAIL + 1),
+                        x + o,
+                        y + 0.04,
+                    );
+                    let leaf = Shape::circle(0.2, shade(FOREST, 18)).layer(L_DETAIL + 2);
+                    putg(out, key + 3, leaf, x + o - 0.08, y + 0.12);
+                    let light = Shape::circle(0.09, shade(FOREST, 40)).layer(L_DETAIL + 3);
+                    putg(out, key + 4, light, x + o - 0.12, y + 0.18);
+                }
+                TileKind::GoldMine => {
+                    putg(out, key, square(GRASS), x, y);
+                    let mound = Shape::rounded_box(Vec2::new(0.46, 0.4), 0.25, MINE)
+                        .outline(0.04, shade(MINE, -40));
+                    putg(out, key + 1, mound.layer(L_DETAIL), x, y);
+                    let door = Shape::rounded_box(Vec2::new(0.13, 0.15), 0.1, [30, 20, 12, 255]);
+                    putg(out, key + 2, door.layer(L_DETAIL + 1), x, y - 0.12);
+                    for (k, (dx, dy, r)) in
+                        [(-0.2, 0.15, 0.1), (0.18, 0.2, 0.08), (0.05, 0.27, 0.06)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let nugget = Shape::circle(r, GOLD).outline(0.02, [160, 110, 20, 255]);
+                        putg(
+                            out,
+                            key + 3 + k as u32,
+                            nugget.layer(L_DETAIL + 2),
+                            x + dx,
+                            y + dy,
+                        );
+                    }
+                }
+                TileKind::Water => {
+                    putg(out, key, square(shade(WATER, (v % 3) as i16 * 4)), x, y);
+                    let wave =
+                        Shape::arc(0.12, 0.03, 0.4, 2.7, shade(WATER, 50)).blend(Blend::Alpha);
+                    putg(out, key + 1, wave.layer(L_DETAIL), x + o, y + o);
+                    for (k, (dx, dy)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate()
+                    {
+                        let land =
+                            kind_at(t.x + dx, t.y + dy).is_some_and(|k| k != TileKind::Water);
+                        if land {
+                            let half = if dx == 0 {
+                                Vec2::new(0.5, 0.06)
+                            } else {
+                                Vec2::new(0.06, 0.5)
+                            };
+                            let edge = Shape::rounded_box(half, 0.03, SAND).layer(L_DETAIL + 1);
+                            putg(
+                                out,
+                                key + 2 + k as u32,
+                                edge,
+                                x + f32::from(dx) * 0.44,
+                                y - f32::from(dy) * 0.44,
+                            );
+                        }
+                    }
+                }
+                TileKind::Rock => {
+                    putg(out, key, square(SAND), x, y);
+                    let stone = Shape::rounded_box(Vec2::new(0.3, 0.22), 0.15, ROCK)
+                        .outline(0.03, shade(ROCK, -40));
+                    putg(out, key + 1, stone.layer(L_DETAIL), x + o, y);
+                    let pebble = Shape::circle(0.1, shade(ROCK, 20)).layer(L_DETAIL);
+                    putg(out, key + 2, pebble, x - o + 0.2, y - 0.25);
+                }
             }
         }
     });
@@ -107,55 +207,159 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         let (x, y) = world(building.centre());
         let half = f32::from(rect.w) / 2.0 - 0.08;
         let built = building.built();
-        let (body, trim) = if built {
-            (body, trim)
+        let boxed = |hx: f32, hy: f32, r: f32, c| Shape::rounded_box(Vec2::new(hx, hy), r, c);
+        put(
+            out,
+            0,
+            boxed(half, half, 0.12, SHADOW)
+                .blend(Blend::Alpha)
+                .layer(L_BUILDING - 1),
+            x + 0.08,
+            y - 0.1,
+        );
+        if built {
+            put(
+                out,
+                1,
+                boxed(half, half, 0.12, trim).layer(L_BUILDING),
+                x,
+                y,
+            );
+            let roof = half - 0.18;
+            put(
+                out,
+                2,
+                boxed(roof, roof, 0.16, body).layer(L_BUILDING + 1),
+                x,
+                y + 0.06,
+            );
+            put(
+                out,
+                3,
+                boxed(roof, roof * 0.45, 0.14, shade(body, 28)).layer(L_BUILDING + 1),
+                x,
+                y + 0.06 + roof * 0.5,
+            );
+            put(
+                out,
+                4,
+                boxed(0.14, 0.17, 0.08, shade(trim, -30)).layer(L_BUILDING + 2),
+                x,
+                y - half + 0.17,
+            );
+            let accent = match building.kind {
+                BuildingKind::Hall => Shape::line(Vec2::new(0.0, 0.5), 0.05, WOOD),
+                BuildingKind::Farm => boxed(half * 0.7, 0.05, 0.02, [200, 180, 80, 255]),
+                BuildingKind::Barracks => Shape::line(Vec2::new(0.5, 0.5), 0.07, STEEL),
+                BuildingKind::LumberMill => Shape::ring(0.22, 0.06, STEEL),
+                BuildingKind::Blacksmith => boxed(0.12, 0.25, 0.03, [70, 64, 60, 255]),
+                BuildingKind::Tower => Shape::ring(half * 0.55, 0.09, shade(trim, 40)),
+            };
+            let (ax, ay) = match building.kind {
+                BuildingKind::Hall => (x + half * 0.6, y + half * 0.3),
+                BuildingKind::Barracks => (x - 0.25, y - 0.25),
+                BuildingKind::Blacksmith => (x + half * 0.6, y + half * 0.5),
+                _ => (x, y + 0.06),
+            };
+            put(out, 5, accent.layer(L_BUILDING + 2), ax, ay);
+            if building.kind == BuildingKind::Hall {
+                put(
+                    out,
+                    6,
+                    boxed(0.16, 0.1, 0.02, body)
+                        .outline(0.03, INK)
+                        .layer(L_BUILDING + 2),
+                    x + half * 0.6 + 0.16,
+                    y + half * 0.3 + 0.42,
+                );
+            }
         } else {
-            ([120, 100, 70, 255], [70, 56, 36, 255])
-        };
-        out.instance("wall")
-            .look(Shape::rounded_box(Vec2::splat(half), 0.12, trim).layer(L_BUILDING))
-            .look(place(x, y));
-        out.instance("roof")
-            .look(Shape::rounded_box(Vec2::splat(half - 0.25), 0.2, body).layer(L_BUILDING + 1))
-            .look(place(x, y));
+            let done = f32::from(building.progress) / f32::from(building.kind.build_ticks());
+            put(
+                out,
+                1,
+                boxed(half, half, 0.05, [150, 120, 80, 150])
+                    .outline(0.05, WOOD)
+                    .blend(Blend::Alpha)
+                    .layer(L_BUILDING),
+                x,
+                y,
+            );
+            let up = half * done.clamp(0.05, 1.0);
+            put(
+                out,
+                2,
+                boxed(half - 0.1, up, 0.04, [170, 140, 96, 255]).layer(L_BUILDING + 1),
+                x,
+                y - half + up,
+            );
+            for k in 0..3 {
+                let post =
+                    Shape::line(Vec2::new(0.0, half * 2.0), 0.05, WOOD).layer(L_BUILDING + 2);
+                put(
+                    out,
+                    3 + k,
+                    post,
+                    x - half + f32::from(k as u8) * half,
+                    y - half,
+                );
+            }
+        }
+        let hp = f32::from(building.hp) / f32::from(building.kind.hp());
+        if built && hp < 0.5 {
+            put(
+                out,
+                7,
+                Shape::circle(0.18, [30, 24, 20, 200])
+                    .blend(Blend::Alpha)
+                    .layer(L_BUILDING + 2),
+                x - half * 0.4,
+                y + half * 0.3,
+            );
+            let flame = if hp < 0.25 {
+                [255, 140, 40, 230]
+            } else {
+                [60, 50, 44, 180]
+            };
+            put(
+                out,
+                8,
+                Shape::circle(0.12, flame)
+                    .blend(Blend::Alpha)
+                    .layer(L_BUILDING + 3),
+                x + half * 0.35,
+                y - half * 0.2,
+            );
+        }
         let name = building_name(building.kind, false);
-        let size = (0.4_f32).min(f32::from(rect.w) * 1.6 / name.len() as f32);
-        out.instance("name")
+        let size = (0.32_f32).min(f32::from(rect.w) * 1.4 / name.len() as f32);
+        out.instance(&9u32)
             .look(
                 Text::new(name, size, INK)
                     .alignment(Alignment::Center)
-                    .layer(L_BUILDING + 3),
+                    .layer(L_BUILDING + 4),
             )
-            .look(place(x, y + 0.1));
+            .look(place(x, y - half + 0.5));
         if building.shot > 0 {
             let (tx, ty) = world(building.aim);
             let done = 1.0 - f32::from(building.shot) / f32::from(SHOT_TICKS);
-            out.instance("shot")
-                .look(
-                    Shape::circle(0.1, [255, 200, 120, 255])
-                        .blend(Blend::Alpha)
-                        .layer(L_MARK + 2),
-                )
-                .look(place(x + (tx - x) * done, y + (ty - y) * done));
+            let lift = 2.4 * done * (1.0 - done);
+            put(
+                out,
+                10,
+                Shape::circle(0.1, [255, 200, 120, 255])
+                    .blend(Blend::Alpha)
+                    .layer(L_MARK + 2),
+                x + (tx - x) * done,
+                y + half + (ty - y - half) * done + lift,
+            );
         }
         if selected {
-            out.instance("ring")
-                .look(
-                    Shape::rounded_box(Vec2::splat(half + 0.06), 0.12, [0, 0, 0, 0])
-                        .outline(0.06, SELECTED)
-                        .blend(Blend::Alpha)
-                        .layer(L_MARK),
-                )
-                .look(place(x, y));
+            let ring = boxed(half + 0.06, half + 0.06, 0.12, [0, 0, 0, 0]).outline(0.06, SELECTED);
+            put(out, 11, ring.blend(Blend::Alpha).layer(L_MARK), x, y);
         }
-        let hurt = building.hp < building.kind.hp();
         let bars = [
-            (hurt || selected).then(|| {
-                (
-                    f32::from(building.hp) / f32::from(building.kind.hp()),
-                    SELECTED,
-                )
-            }),
+            (hp < 1.0 || selected).then_some((hp, SELECTED)),
             (!built).then(|| {
                 let total = f32::from(building.kind.build_ticks());
                 (f32::from(building.progress) / total, GOLD)
@@ -179,72 +383,136 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         if unit.owner != local && fog.get(&terrain, local, unit.tile()) != FogState::Visible {
             return;
         }
-        let (fill, edge) = faction_colour(players.seats[unit.owner.index()].faction);
+        let faction = players.seats[unit.owner.index()].faction;
+        let (fill, edge) = faction_colour(faction);
         let (x, y) = world(unit.at);
-        let shape = match unit.kind {
-            UnitKind::Worker => Shape::circle(0.26, fill),
-            UnitKind::Melee => Shape::rounded_box(Vec2::splat(0.3), 0.08, fill),
-            UnitKind::Ranged => Shape::circle(0.3, fill),
+        let centre = unit.step.centre();
+        let moving = unit.at != centre;
+        let face =
+            if centre[0] < unit.at[0] || (!moving && unit.aim[0] < unit.at[0] && unit.shot > 0) {
+                -1.0
+            } else {
+                1.0
+            };
+        let bob = if moving && (unit.at[0] + unit.at[1]).rem_euclid(16) < 8 {
+            0.05
+        } else {
+            0.0
         };
-        out.instance("body")
-            .look(shape.outline(0.06, edge).layer(L_UNIT))
-            .look(place(x, y));
-        let badge = match unit.kind {
-            UnitKind::Worker => None,
-            UnitKind::Melee => Some(Shape::rounded_box(Vec2::new(0.06, 0.2), 0.02, INK)),
-            UnitKind::Ranged => Some(Shape::ring(0.14, 0.05, INK)),
+        let y = y + bob;
+        put(
+            out,
+            0,
+            Shape::rounded_box(Vec2::new(0.24, 0.08), 0.08, SHADOW)
+                .blend(Blend::Alpha)
+                .layer(L_UNIT - 1),
+            x,
+            y - 0.28 - bob,
+        );
+        let body = match unit.kind {
+            UnitKind::Melee => Shape::rounded_box(Vec2::new(0.24, 0.22), 0.08, fill),
+            _ => Shape::circle(0.22, fill),
         };
-        if let Some(badge) = badge {
-            out.instance("badge")
-                .look(badge.layer(L_UNIT + 1))
-                .look(place(x, y));
+        put(out, 1, body.outline(0.05, edge).layer(L_UNIT), x, y - 0.04);
+        let skin = match faction {
+            Faction::Ember => [140, 176, 96, 255],
+            Faction::Tide => [236, 204, 166, 255],
+        };
+        put(
+            out,
+            2,
+            Shape::circle(0.12, skin)
+                .outline(0.03, edge)
+                .layer(L_UNIT + 1),
+            x,
+            y + 0.2,
+        );
+        let cap = match faction {
+            Faction::Ember => Shape::rounded_box(Vec2::new(0.13, 0.03), 0.03, INK),
+            Faction::Tide => Shape::arc(0.12, 0.06, 0.2, 2.94, STEEL),
+        };
+        put(out, 3, cap.layer(L_UNIT + 2), x, y + 0.24);
+        let (tool, tx, ty) = match unit.kind {
+            UnitKind::Worker => (
+                Shape::line(Vec2::new(face * 0.12, 0.26), 0.05, WOOD),
+                x + face * 0.16,
+                y - 0.12,
+            ),
+            UnitKind::Melee => (
+                Shape::line(Vec2::new(face * 0.1, 0.36), 0.06, STEEL),
+                x + face * 0.22,
+                y - 0.14,
+            ),
+            UnitKind::Ranged => {
+                let (a, b) = if face > 0.0 {
+                    (-1.2, 1.2)
+                } else {
+                    (1.94, 4.34)
+                };
+                (Shape::arc(0.24, 0.045, a, b, WOOD), x + face * 0.06, y)
+            }
+        };
+        put(out, 4, tool.layer(L_UNIT + 2), tx, ty);
+        if unit.kind == UnitKind::Melee {
+            put(
+                out,
+                5,
+                Shape::circle(0.12, edge)
+                    .outline(0.035, STEEL)
+                    .layer(L_UNIT + 2),
+                x - face * 0.2,
+                y - 0.06,
+            );
         }
         let carried = match unit.cargo {
             Cargo::Empty => None,
-            Cargo::Gold => Some(GOLD),
-            Cargo::Lumber => Some(LUMBER),
+            Cargo::Gold => Some(Shape::circle(0.1, GOLD).outline(0.025, [150, 100, 20, 255])),
+            Cargo::Lumber => {
+                Some(Shape::capsule(Vec2::new(0.22, 0.0), 0.06, LUMBER).outline(0.02, WOOD))
+            }
         };
-        if let Some(colour) = carried {
-            out.instance("cargo")
-                .look(
-                    Shape::rounded_box(Vec2::splat(0.12), 0.03, colour)
-                        .outline(0.03, [20, 16, 8, 255])
-                        .layer(L_UNIT + 1),
-                )
-                .look(place(x + 0.2, y + 0.18));
+        if let Some(c) = carried {
+            put(out, 6, c.layer(L_UNIT + 3), x - face * 0.24, y + 0.06);
         }
         if unit.shot > 0 {
             let (tx, ty) = world(unit.aim);
             let done = 1.0 - f32::from(unit.shot) / f32::from(SHOT_TICKS);
-            let (px, py, r, colour) = if unit.kind == UnitKind::Ranged {
+            let shot = if unit.kind == UnitKind::Ranged {
+                let lift = 1.6 * done * (1.0 - done);
                 (
+                    Shape::circle(0.07, [255, 236, 160, 255]),
                     x + (tx - x) * done,
-                    y + (ty - y) * done,
-                    0.08,
-                    [255, 236, 160, 255],
+                    y + (ty - y) * done + lift,
                 )
             } else {
-                (tx, ty, 0.18 * (1.0 - done) + 0.05, [255, 120, 80, 220])
+                let r = 0.3 * (1.0 - done) + 0.08;
+                (Shape::arc(r, 0.06, 0.3, 2.8, [255, 120, 80, 220]), tx, ty)
             };
-            out.instance("shot")
-                .look(
-                    Shape::circle(r, colour)
-                        .blend(Blend::Alpha)
-                        .layer(L_MARK + 2),
-                )
-                .look(place(px, py));
+            put(
+                out,
+                7,
+                shot.0.blend(Blend::Alpha).layer(L_MARK + 2),
+                shot.1,
+                shot.2,
+            );
         }
         let hurt = unit.hp < unit.kind.hp();
         if hurt || selected {
             let done = f32::from(unit.hp) / f32::from(unit.kind.hp().max(1));
-            meter(out, 0, x, y + 0.5, 0.6, done, SELECTED);
+            meter(out, 0, x, y + 0.48, 0.6, done, SELECTED);
         }
         if !selected {
             return;
         }
-        out.instance("ring")
-            .look(Shape::ring(0.4, 0.05, SELECTED).layer(L_MARK))
-            .look(place(x, y));
+        put(
+            out,
+            8,
+            Shape::ring(0.36, 0.05, SELECTED)
+                .blend(Blend::Alpha)
+                .layer(L_UNIT - 1),
+            x,
+            y - 0.12 - bob,
+        );
         let target = match unit.task {
             Task::Move { goal } | Task::AttackMove { goal } => Some(goal),
             Task::Harvest { target } => Some(target),
@@ -252,13 +520,15 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         };
         if let Some(t) = target {
             let (tx, ty) = tile_centre(t);
-            out.instance("target")
-                .look(
-                    Shape::ring(0.3, 0.04, [255, 255, 255, 170])
-                        .blend(Blend::Alpha)
-                        .layer(L_MARK),
-                )
-                .look(place(tx, ty));
+            put(
+                out,
+                9,
+                Shape::ring(0.3, 0.04, [255, 255, 255, 170])
+                    .blend(Blend::Alpha)
+                    .layer(L_MARK),
+                tx,
+                ty,
+            );
         }
     });
 }
@@ -382,15 +652,16 @@ fn fog(
     for ty in rows {
         for tx in cols.clone() {
             let t = TilePos::new(tx as i16, ty as i16);
-            let shade = match fog.get(&terrain, local, t) {
+            // Unexplored tiles overlap as rounded blobs, so the dark has soft corners.
+            let (shade, half, corner) = match fog.get(&terrain, local, t) {
                 FogState::Visible => continue,
-                FogState::Explored => [0, 0, 0, 130],
-                FogState::Unexplored => [0, 0, 0, 255],
+                FogState::Explored => ([0, 0, 0, 130], 0.5, 0.0),
+                FogState::Unexplored => ([4, 6, 10, 255], 0.64, 0.4),
             };
             let (x, y) = tile_centre(t);
             view.instance(&(ty as u32 * 1024 + tx as u32))
                 .look(
-                    Shape::rounded_box(Vec2::splat(0.5), 0.0, shade)
+                    Shape::rounded_box(Vec2::splat(half), corner, shade)
                         .blend(Blend::Alpha)
                         .layer(L_FOG),
                 )
@@ -451,6 +722,8 @@ fn hud(
     let bar = layout.bar as f32;
     panel(view, "top", 0.0, 0.0, w, top, PANEL, L_HUD);
     panel(view, "bar", 0.0, h - bar, w, bar, PANEL, L_HUD);
+    panel(view, "top-edge", 0.0, top - 2.0, w, 2.0, ARMED, L_HUD + 1);
+    panel(view, "bar-edge", 0.0, h - bar, w, 2.0, ARMED, L_HUD + 1);
 
     let players = *read.resource::<Players>();
     let seat = players.seats[local.index()];
@@ -506,7 +779,8 @@ fn hud(
             let (px, py) = at(x + bw / 2.0, y + bh / 2.0);
             view.instance(&(2000 + i * 3))
                 .look(
-                    Shape::rounded_box(Vec2::new(bw / 2.0 / s, bh / 2.0 / s), 0.0, fill)
+                    Shape::rounded_box(Vec2::new(bw / 2.0 / s, bh / 2.0 / s), 5.0 / s, fill)
+                        .outline(2.0 / s, [20, 14, 8, 255])
                         .layer(L_HUD + 1),
                 )
                 .look(place(px, py));

@@ -12,12 +12,20 @@ as WebAssembly in a browser, bit for bit.
 
 > All art is drawn from simple shapes in code; no third-party game assets are used.
 
-## Status: Vertical Slice 3
+## Status: Vertical Slice 4
 
 A 32x24 skirmish map (Embers bottom-left, Tides top-right, a river with a ford between them) with
 gold mines, forests that turn to stumps, and fog of war. Each side starts with a Hall, three
 workers, 2000 gold and 1200 lumber.
 
+- **Looks**: everything is drawn in code from simple shapes. Grass varies tile by tile with tufts,
+  forests are clusters of trunks and canopies, water has sandy shorelines and ripples, rocks sit on
+  dry ground, and gold mines glint. Units have shadows, heads, faction skin and headgear, and a tool
+  per kind (pick, sword and shield, bow). They face where they walk, bob as they go, and carry
+  gold or logs on their backs. Buildings cast shadows and have shaded roofs, doors and a mark per
+  kind. A site rises as it is built, smoulders when badly damaged, and tower and archer shots fly
+  in arcs. Unexplored fog has rounded edges, and the HUD has edged panels and rounded buttons.
+  All of it is drawn from saved match state, so none of it touches the simulation or its checksum.
 - **Computer opponent**: in solo play the computer runs the Tides (Normal by default; the
   `ai` start option takes 1 for Easy, 2 for Normal, 0 for an idle opponent). It keeps its workers
   on gold and lumber, trains workers, lays farms before it runs out of food, builds barracks,
@@ -52,7 +60,8 @@ workers, 2000 gold and 1200 lumber.
 - Online play redraws once per turn (about 10 frames a second); there is no movement interpolation between turns yet.
 - There are no computer seats in rooms: the computer opponent plays solo only, and online seats are people.
 - The x86_64 proof is unverified: ./game prove ran on arm64, wasm32 and wasm32-optimized, and x86_64 cannot run on Apple Silicon.
-- The web build is over its size limit: 214,000 B under brotli against 209,408 B, so --check does not pass yet.
+- The web build is over its size limit: 214,719 B under brotli against the tier's 209,408 B, so the build's --check does not pass yet; the code needs a deeper trim (the allowance has not been raised).
+- Units have no hit flash or death puff yet: those need view-side memory of past ticks, which the drawing doesn't keep.
 
 ## Controls
 
@@ -106,6 +115,11 @@ bun ~/Source/exact/game/web/build.mjs --game . --development --serve   # the web
 ```
 
 Without that access you can still read the code and play the hosted web build.
+
+```sh
+# the live room test: relay, built page, a desktop and a phone client, reload and rejoin
+PLAYWRIGHT=<path to playwright-core/index.mjs> bun relay/room.mjs
+```
 
 ## Layout
 
