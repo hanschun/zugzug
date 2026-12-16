@@ -55,15 +55,22 @@ const fromBase64 = text => Array.from(atob(text), c => c.charCodeAt(0));
 
 /** One relayed turn: every seat's orders in the relay's order, then its ticks. */
 // Every turn waits for the room's game, so none that arrives while it opens is lost.
-let roomGame = Promise.resolve(null);
+let roomGame = Promise.resolve(null), queued = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function play(turn) {
   const ready = roomGame;
+  queued++;
   turns = turns.then(async () => {
+    queued--;
     const g = await ready;
     if (!g || g !== game || turn.n < stamp) return;
     for (const o of turn.orders) await g.send('zz.order', { player: { 0: o.seat }, units: o.units ?? [], command: o.command });
     // A held clock neither draws nor hands over this seat's messages until asked.
-    await g.advance(turn.ticks); await g.draw(1); stamp = turn.n + 1;
+    // A turn's ticks are spread over its 100 ms, drawn one by one, so a room moves as
+    // smoothly as solo play; a seat behind (turns waiting) catches up in one step.
+    if (queued > 0 || turn.ticks < 2) { await g.advance(turn.ticks); await g.draw(1); }
+    else for (let k = 0; k < turn.ticks; k++) { await g.advance(1); await g.draw(1); if (k + 1 < turn.ticks && queued === 0) await sleep(10); }
+    stamp = turn.n + 1;
     if (stamp % SNAP_TURNS === 0) ws?.send(JSON.stringify({ t: 'snapshot', turn: stamp, data: toBase64(await g.save()) }));
   }).catch(e => say(String(e)));
 }

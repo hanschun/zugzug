@@ -15,7 +15,9 @@ const server = Bun.serve({ port: 8791, async fetch(req) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 await sleep(500);
 const software = process.env.SOFT !== '0';
-const browser = await chromium.launch({ headless: true, channel: 'chromium', args: ['--enable-unsafe-webgpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', ...(software ? ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader'] : [])] });
+// Each client gets its own browser, so the two never share one software GPU.
+const launch = () => chromium.launch({ headless: true, channel: 'chromium', args: ['--enable-unsafe-webgpu', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', ...(software ? ['--use-angle=swiftshader', '--use-webgpu-adapter=swiftshader'] : [])] });
+const browser = await launch(), browser2 = await launch();
 // Every page records what its WebSocket hears and sends.
 const tap = () => {
   window.zz = { heard: [], sent: [] };
@@ -26,7 +28,7 @@ const tap = () => {
   };
 };
 const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
+const phone = await browser2.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3 });
 const report = { errors: [] };
 const watch = (p, name) => { p.on('pageerror', e => report.errors.push(name + ': ' + e.message)); p.on('console', m => { if (m.type() === 'error') report.errors.push(name + ' console: ' + m.text()); }); };
 const base = 'http://localhost:8791/?allow-fallback&relay=ws://localhost:8790';
@@ -68,7 +70,7 @@ report.rejoinDesyncs = (await a.evaluate(() => window.zz.heard.filter(m => m.t =
 report.rejoinStatus = await status(b);
 await b.screenshot({ path: out + '/phone-rejoined.png' });
 console.log(JSON.stringify(report, null, 1));
-await browser.close(); server.stop(true); relay.kill();
+await browser.close(); await browser2.close(); server.stop(true); relay.kill();
 const errors = report.errors.filter(e => !e.includes('404'));
 const ok = report.hashes.ticks > 0 && report.hashes.mismatched.length === 0 && report.rejoinHashes.ticks > 0 && report.rejoinHashes.last > report.hashes.last && report.rejoinHashes.mismatched.length === 0 && report.desyncs + report.rejoinDesyncs === 0 && errors.length === 0;
 console.log(ok ? 'room: pass' : 'room: FAIL');
