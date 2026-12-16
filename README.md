@@ -12,7 +12,7 @@ as WebAssembly in a browser, bit for bit.
 
 > All art is drawn from simple shapes in code; no third-party game assets are used.
 
-## Status: Vertical Slice 4
+## Status: Vertical Slice 5
 
 A 32x24 skirmish map (Embers bottom-left, Tides top-right, a river with a ford between them) with
 gold mines, forests that turn to stumps, and fog of war. Each side starts with a Hall, three
@@ -26,10 +26,15 @@ workers, 2000 gold and 1200 lumber.
   kind. A site rises as it is built, smoulders when badly damaged, and tower and archer shots fly
   in arcs. Unexplored fog has rounded edges, and the HUD has edged panels and rounded buttons.
   All of it is drawn from saved match state, so none of it touches the simulation or its checksum.
+- **Riders and catapults**: a Stable (700g/400l, needs a Blacksmith) trains Raiders (Embers) or Lancers
+  (Tides): fast mounted melee with 90 hit points. A Workshop (500g/400l, needs a Lumber Mill) builds
+  Hurlers or Mangonels: slow siege with a reach of 6 tiles whose stone also hits every other enemy unit
+  within a tile of its target for half damage. Blacksmith upgrades apply to both. The build menu has a
+  second page (MORE) for the Tower, Stable and Workshop.
 - **Computer opponent**: in solo play the computer runs the Tides (Normal by default; the
   `ai` start option takes 1 for Easy, 2 for Normal, 0 for an idle opponent). It keeps its workers
   on gold and lumber, trains workers, lays farms before it runs out of food, builds barracks,
-  lumber mill, blacksmith and a tower, trains a mix of wardens and archers, researches upgrades,
+  lumber mill, blacksmith, tower, stable and workshop (Normal), trains wardens, archers, riders and up to two catapults, moves workers between gold and lumber by what it is short of, researches upgrades,
   and sends its idle army at your base in waves: the first after about three minutes on Normal
   (six fighters), four minutes on Easy (four). It gives the same orders a player does, inside the
   deterministic tick, so it is tested and proved like everything else.
@@ -57,11 +62,11 @@ workers, 2000 gold and 1200 lumber.
 
 ## Known gaps
 
-- Online play redraws once per turn (about 10 frames a second); there is no movement interpolation between turns yet.
+- Online play draws every tick of a turn spread over its 100 ms, but this is only verified in the room test under software rendering; real-device smoothness is unmeasured.
 - There are no computer seats in rooms: the computer opponent plays solo only, and online seats are people.
 - The x86_64 proof is unverified: ./game prove ran on arm64, wasm32 and wasm32-optimized, and x86_64 cannot run on Apple Silicon.
-- The web build is over its size limit: 214,719 B under brotli against the tier's 209,408 B, so the build's --check does not pass yet; the code needs a deeper trim (the allowance has not been raised).
-- Units have no hit flash or death puff yet: those need view-side memory of past ticks, which the drawing doesn't keep.
+- The web build is 218,449 B under brotli against a tier limit of 219,648 B (a 54 KiB allowance): about 1.2 KB of headroom, so the next feature needs a trim or another recorded allowance.
+- The computer rarely shows a catapult in its first waves (it keeps at most two and spends gold on riders and archers too), so siege art is the least seen in screenshots.
 
 ## Controls
 

@@ -213,21 +213,22 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                         if mine(0, 1) { 1.0 } else { 0.5 },
                     );
                     let (cx, cy) = (x + sw - 0.5, y - sh + 0.5);
-                    let mound = Shape::rounded_box(Vec2::new(sw - 0.06, sh - 0.1), sh * 0.6, MINE)
-                        .outline(0.05, shade(MINE, -40));
+                    let mound = Shape::rounded_box(
+                        Vec2::new(sw - 0.06, sh - 0.1),
+                        (sw.min(sh) * 0.6).min(0.4),
+                        MINE,
+                    )
+                    .outline(0.05, shade(MINE, -40));
                     putg(out, key + 1, mound.layer(L_DETAIL), cx, cy);
                     let top = Shape::rounded_box(
                         Vec2::new(sw * 0.7, sh * 0.35),
-                        sh * 0.3,
+                        (sh * 0.3).min(sw * 0.7),
                         shade(MINE, 22),
                     );
                     putg(out, key + 2, top.layer(L_DETAIL), cx, cy + sh * 0.35);
-                    let door = Shape::rounded_box(
-                        Vec2::new(0.22 * sw, 0.26 * sh),
-                        0.18 * sh,
-                        [30, 20, 12, 255],
-                    )
-                    .outline(0.05, WOOD);
+                    let door =
+                        Shape::rounded_box(Vec2::new(0.22 * sw, 0.26 * sh), 0.1, [30, 20, 12, 255])
+                            .outline(0.05, WOOD);
                     putg(out, key + 3, door.layer(L_DETAIL + 1), cx, cy - sh * 0.3);
                     for (k, (dx, dy, r)) in [
                         (-0.55, 0.3, 0.13),
