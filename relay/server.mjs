@@ -3,7 +3,7 @@
 // and broadcasts them as numbered turns in one order, so every machine runs the
 // same deterministic match (delayed lockstep). It compares hash checks to catch
 // a desync, and replays the turn log (and the latest snapshot) to a late joiner
-// or a reconnecting seat. Message shapes follow Exact 3's draft relay RFC
+// or a reconnecting seat. Message shapes follow Exact's draft relay RFC
 // (hello/welcome, input, turn, hash_check, desync, snapshot).
 //
 //   bun relay/server.mjs            # ws://localhost:8787
