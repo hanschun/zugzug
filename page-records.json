@@ -5,11 +5,15 @@
       {
         "bytes": 23796,
         "for": "slice 2: buildings, training, combat, separation, win/loss, the context HUD, and the bridge for relay orders"
+      },
+      {
+        "bytes": 7220,
+        "for": "slice 3 and 4: the computer opponent, blacksmith upgrades, tower, local selection, snapshot rejoin, and procedural terrain, unit and building art"
       }
     ],
     "tierAllowance": {
-      "bytes": 45056,
-      "for": "the RTS sim (tiles, fog, A*, buildings, training, combat, commands, HUD text) and the host bridge that carries relay orders, over the 2D starter's 161476 B floor"
+      "bytes": 51200,
+      "for": "the RTS sim (tiles, fog, A*, buildings, training, combat, research, the computer opponent), procedural art and HUD text, and the host bridge that carries relay orders, over the 2D starter floor"
     }
   }
 }
