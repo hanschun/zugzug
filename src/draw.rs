@@ -105,6 +105,8 @@ struct Puff {
 }
 
 const FLASH: u8 = 8;
+/// How much larger units draw than their footprint math, for reading at a glance.
+const UNIT_SCALE: f32 = 1.35;
 const PUFF: u8 = 30;
 
 /// After each tick: flashes for units that lost hit points, puffs for units gone.
@@ -201,23 +203,49 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 }
                 TileKind::GoldMine => {
                     putg(out, key, square(GRASS), x, y);
-                    let mound = Shape::rounded_box(Vec2::new(0.46, 0.4), 0.25, MINE)
-                        .outline(0.04, shade(MINE, -40));
-                    putg(out, key + 1, mound.layer(L_DETAIL), x, y);
-                    let door = Shape::rounded_box(Vec2::new(0.13, 0.15), 0.1, [30, 20, 12, 255]);
-                    putg(out, key + 2, door.layer(L_DETAIL + 1), x, y - 0.12);
-                    for (k, (dx, dy, r)) in
-                        [(-0.2, 0.15, 0.1), (0.18, 0.2, 0.08), (0.05, 0.27, 0.06)]
-                            .into_iter()
-                            .enumerate()
+                    // One mound per mine, drawn from its top-left tile over all it covers.
+                    let mine = |dx, dy| kind_at(t.x + dx, t.y + dy) == Some(TileKind::GoldMine);
+                    if mine(-1, 0) || mine(0, -1) {
+                        continue;
+                    }
+                    let (sw, sh) = (
+                        if mine(1, 0) { 1.0 } else { 0.5 },
+                        if mine(0, 1) { 1.0 } else { 0.5 },
+                    );
+                    let (cx, cy) = (x + sw - 0.5, y - sh + 0.5);
+                    let mound = Shape::rounded_box(Vec2::new(sw - 0.06, sh - 0.1), sh * 0.6, MINE)
+                        .outline(0.05, shade(MINE, -40));
+                    putg(out, key + 1, mound.layer(L_DETAIL), cx, cy);
+                    let top = Shape::rounded_box(
+                        Vec2::new(sw * 0.7, sh * 0.35),
+                        sh * 0.3,
+                        shade(MINE, 22),
+                    );
+                    putg(out, key + 2, top.layer(L_DETAIL), cx, cy + sh * 0.35);
+                    let door = Shape::rounded_box(
+                        Vec2::new(0.22 * sw, 0.26 * sh),
+                        0.18 * sh,
+                        [30, 20, 12, 255],
+                    )
+                    .outline(0.05, WOOD);
+                    putg(out, key + 3, door.layer(L_DETAIL + 1), cx, cy - sh * 0.3);
+                    for (k, (dx, dy, r)) in [
+                        (-0.55, 0.3, 0.13),
+                        (0.5, 0.4, 0.11),
+                        (0.1, 0.62, 0.09),
+                        (-0.2, 0.05, 0.07),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
-                        let nugget = Shape::circle(r, GOLD).outline(0.02, [160, 110, 20, 255]);
+                        let nugget =
+                            Shape::circle(r * sh * 1.4, GOLD).outline(0.025, [160, 110, 20, 255]);
                         putg(
                             out,
-                            key + 3 + k as u32,
+                            key + 4 + k as u32,
                             nugget.layer(L_DETAIL + 2),
-                            x + dx,
-                            y + dy,
+                            cx + dx * sw,
+                            cy + dy * sh,
                         );
                     }
                 }
@@ -467,7 +495,16 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             0.0
         };
         let y = y + bob;
-        put(
+        // A unit is drawn larger than its tile math, scaled about its feet' centre.
+        let big = |out: &mut Out<'_>, key: u32, shape: Shape, px: f32, py: f32| {
+            let pose = Pose {
+                translation: Vec3::new(x + (px - x) * UNIT_SCALE, y + (py - y) * UNIT_SCALE, 0.0),
+                scale: Vec3::new(UNIT_SCALE, UNIT_SCALE, 1.0),
+                ..Pose::IDENTITY
+            };
+            out.instance(&key).look(shape).look(Place(pose));
+        };
+        big(
             out,
             0,
             Shape::rounded_box(Vec2::new(0.24, 0.08), 0.08, SHADOW)
@@ -480,7 +517,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             UnitKind::Melee => Shape::rounded_box(Vec2::new(0.24, 0.22), 0.08, fill),
             _ => Shape::circle(0.22, fill),
         };
-        put(out, 1, body.outline(0.05, edge).layer(L_UNIT), x, y - 0.04);
+        big(out, 1, body.outline(0.05, edge).layer(L_UNIT), x, y - 0.04);
         let flash = out
             .resource::<Effects>(read)
             .hits
@@ -488,8 +525,8 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             .find(|h| h.entity == entity)
             .map_or(0, |h| h.flash);
         if flash > 0 {
-            let a = 40 + flash * 22;
-            put(
+            let a = 20 + flash * 14;
+            big(
                 out,
                 10,
                 Shape::circle(0.3, [255, 255, 255, a])
@@ -503,7 +540,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             Faction::Ember => [140, 176, 96, 255],
             Faction::Tide => [236, 204, 166, 255],
         };
-        put(
+        big(
             out,
             2,
             Shape::circle(0.12, skin)
@@ -516,7 +553,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             Faction::Ember => Shape::rounded_box(Vec2::new(0.13, 0.03), 0.03, INK),
             Faction::Tide => Shape::arc(0.12, 0.06, 0.2, 2.94, STEEL),
         };
-        put(out, 3, cap.layer(L_UNIT + 2), x, y + 0.24);
+        big(out, 3, cap.layer(L_UNIT + 2), x, y + 0.24);
         let (tool, tx, ty) = match unit.kind {
             UnitKind::Worker => (
                 Shape::line(Vec2::new(face * 0.12, 0.26), 0.05, WOOD),
@@ -537,9 +574,9 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 (Shape::arc(0.24, 0.045, a, b, WOOD), x + face * 0.06, y)
             }
         };
-        put(out, 4, tool.layer(L_UNIT + 2), tx, ty);
+        big(out, 4, tool.layer(L_UNIT + 2), tx, ty);
         if unit.kind == UnitKind::Melee {
-            put(
+            big(
                 out,
                 5,
                 Shape::circle(0.12, edge)
@@ -557,7 +594,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             }
         };
         if let Some(c) = carried {
-            put(out, 6, c.layer(L_UNIT + 3), x - face * 0.24, y + 0.06);
+            big(out, 6, c.layer(L_UNIT + 3), x - face * 0.24, y + 0.06);
         }
         if unit.shot > 0 {
             let (tx, ty) = world(unit.aim);
@@ -589,7 +626,7 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         if !selected {
             return;
         }
-        put(
+        big(
             out,
             8,
             Shape::ring(0.36, 0.05, SELECTED)
