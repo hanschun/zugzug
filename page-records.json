@@ -9,10 +9,14 @@
       {
         "bytes": 7220,
         "for": "slice 3 and 4: the computer opponent, blacksmith upgrades, tower, local selection, snapshot rejoin, and procedural terrain, unit and building art"
+      },
+      {
+        "bytes": 3730,
+        "for": "slice 5: view effects (hit flash, death puff, water glints), bigger unit art, mounted riders and catapults with stables and workshops, and the computer using them"
       }
     ],
     "tierAllowance": {
-      "bytes": 51200,
+      "bytes": 55296,
       "for": "the RTS sim (tiles, fog, A*, buildings, training, combat, research, the computer opponent), procedural art and HUD text, and the host bridge that carries relay orders, over the 2D starter floor"
     }
   }
