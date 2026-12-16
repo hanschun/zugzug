@@ -129,6 +129,10 @@ pub enum UnitKind {
     Melee,
     /// A Spearman or an Archer.
     Ranged,
+    /// A Raider for the Embers, a Lancer for the Tides: fast mounted melee.
+    Rider,
+    /// A Hurler or a Mangonel: slow siege whose stones splash onto neighbours.
+    Catapult,
 }
 
 /// A unit kind's numbers: hit points, damage a blow, reach in tiles, ticks between
@@ -179,6 +183,26 @@ impl UnitKind {
                 cost: (500, 50),
                 train: 300,
             },
+            UnitKind::Rider => UnitStats {
+                hp: 90,
+                damage: 11,
+                range: 1,
+                cooldown: 48,
+                speed: (6, 4),
+                sight: 5,
+                cost: (600, 150),
+                train: 420,
+            },
+            UnitKind::Catapult => UnitStats {
+                hp: 100,
+                damage: 20,
+                range: 6,
+                cooldown: 180,
+                speed: (2, 1),
+                sight: 7,
+                cost: (450, 300),
+                train: 540,
+            },
         }
     }
 
@@ -206,7 +230,14 @@ pub enum BuildingKind {
     Blacksmith,
     /// A guard tower: it shoots the nearest enemy unit in reach.
     Tower,
+    /// Trains riders; needs a blacksmith.
+    Stable,
+    /// Builds catapults; needs a lumber mill.
+    Workshop,
 }
+
+/// A catapult stone's share for each other enemy unit within a tile of its target.
+pub const SPLASH_DIVISOR: u16 = 2;
 
 /// A tower's blow, reach in tiles and ticks between shots.
 pub const TOWER_DAMAGE: u16 = 8;
@@ -214,15 +245,6 @@ pub const TOWER_RANGE: i32 = 5;
 pub const TOWER_COOLDOWN: u16 = 60;
 
 impl BuildingKind {
-    /// Every kind a worker may lay, in the build menu's order.
-    pub const LAID: [BuildingKind; 5] = [
-        BuildingKind::Farm,
-        BuildingKind::Barracks,
-        BuildingKind::LumberMill,
-        BuildingKind::Blacksmith,
-        BuildingKind::Tower,
-    ];
-
     pub fn size(self) -> i16 {
         match self {
             BuildingKind::Hall | BuildingKind::Barracks => 3,
@@ -242,7 +264,8 @@ impl BuildingKind {
     pub fn needs(self) -> Option<BuildingKind> {
         match self {
             BuildingKind::Blacksmith => Some(BuildingKind::Barracks),
-            BuildingKind::Tower => Some(BuildingKind::LumberMill),
+            BuildingKind::Tower | BuildingKind::Workshop => Some(BuildingKind::LumberMill),
+            BuildingKind::Stable => Some(BuildingKind::Blacksmith),
             _ => None,
         }
     }
@@ -263,6 +286,8 @@ impl BuildingKind {
             BuildingKind::LumberMill => 600,
             BuildingKind::Blacksmith => 700,
             BuildingKind::Tower => 500,
+            BuildingKind::Stable => 600,
+            BuildingKind::Workshop => 650,
         }
     }
 
@@ -275,6 +300,8 @@ impl BuildingKind {
             BuildingKind::LumberMill => (600, 450),
             BuildingKind::Blacksmith => (800, 450),
             BuildingKind::Tower => (550, 200),
+            BuildingKind::Stable => (700, 400),
+            BuildingKind::Workshop => (500, 400),
         }
     }
 
@@ -287,6 +314,7 @@ impl BuildingKind {
             BuildingKind::LumberMill => 420,
             BuildingKind::Blacksmith => 480,
             BuildingKind::Tower => 480,
+            BuildingKind::Stable | BuildingKind::Workshop => 540,
         }
     }
 
@@ -304,6 +332,8 @@ impl BuildingKind {
             (self, unit),
             (BuildingKind::Hall, UnitKind::Worker)
                 | (BuildingKind::Barracks, UnitKind::Melee | UnitKind::Ranged)
+                | (BuildingKind::Stable, UnitKind::Rider)
+                | (BuildingKind::Workshop, UnitKind::Catapult)
         )
     }
 }

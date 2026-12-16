@@ -499,13 +499,13 @@ pub fn drive() -> Scenario {
     )
     .step(harvest(4, 13))
     .step(Step::advance(700))
-    .expect(pin(0xcfa5_a480_98e5_8637, 0))
+    .expect(pin(0xb27c_28cc_6189_dbe1, 0))
     .step(harvest(10, 18))
     .step(Step::advance(900))
-    .expect(pin(0x0166_d187_ebab_8497, 0))
+    .expect(pin(0x3c81_8154_52ae_0664, 0))
     .step(move_to(9, 10))
     .step(Step::advance(500))
-    .expect(pin(0x3d9c_8d40_e298_39ed, 0))
+    .expect(pin(0xb761_ca1a_bce5_05a9, 0))
     .step(order(
         &DIGGERS,
         Command::Build {
@@ -514,11 +514,11 @@ pub fn drive() -> Scenario {
         },
     ))
     .step(Step::advance(500))
-    .expect(pin(0xda74_1f57_c1c7_7943, 0))
+    .expect(pin(0x0dea_9c58_8ae4_ade4, 0))
     .step(Step::advance(4000))
-    .expect(pin(0x4fdd_8858_c357_3c86, 0))
+    .expect(pin(0xcc7f_fde0_2369_0d75, 0))
     .step(Step::advance(5400))
-    .expect(pin(0x3d3c_2ebc_a3b2_5eb4, 0))
+    .expect(pin(0x0963_3414_5b13_9d49, 0))
 }
 
 #[test]
@@ -1224,4 +1224,114 @@ fn seeded_no_wave_before_three_minutes() {
         .step(Step::wait(Condition::new("a wave", wave), 3 * 60 * 60))
         .run::<TheGame>();
     assert!(!report.passed(), "a wave crossed before three minutes");
+}
+
+fn workshop_built(read: &Read) -> ConditionValue {
+    built(read, BuildingKind::Workshop)
+}
+
+/// A stable needs a blacksmith and a workshop a lumber mill: without them the
+/// orders lay nothing and cost nothing.
+#[test]
+fn stables_and_workshops_need_their_prerequisites() {
+    Scenario::new("new prerequisites", start())
+        .step(lay(5, BuildingKind::Stable, 8, 13))
+        .step(lay(6, BuildingKind::Workshop, 11, 10))
+        .step(Step::advance(1))
+        .expect(Expect::world(condition(
+            "nothing laid, nothing paid",
+            |read| {
+                let none = building(read, BuildingKind::Stable).is_none()
+                    && building(read, BuildingKind::Workshop).is_none();
+                let seat = read.resource::<Players>().seats[0];
+                let paid = (seat.gold, seat.lumber) != (STARTING_GOLD, STARTING_LUMBER);
+                ConditionValue::new(none && !paid, format!("{} gold", seat.gold))
+            },
+        )))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// A workshop behind a mill builds a catapult; its stone strikes a porter and
+/// half as hard each porter beside it.
+#[test]
+fn a_catapult_stone_splashes_onto_neighbours() {
+    Scenario::new("catapult", start())
+        .step(lay(5, BuildingKind::LumberMill, 8, 17))
+        .step(Step::wait(
+            Condition::new("the mill stands", mill_built),
+            900,
+        ))
+        .step(lay(5, BuildingKind::Workshop, 10, 12))
+        .step(Step::wait(
+            Condition::new("the workshop stands", workshop_built),
+            1200,
+        ))
+        .step(order(
+            &[9],
+            Command::Train {
+                unit: UnitKind::Catapult,
+            },
+        ))
+        .step(Step::wait(
+            condition("a catapult", |read| {
+                let n = units_of(read, SEAT, UnitKind::Catapult).len();
+                ConditionValue::new(n == 1, format!("{n} catapults"))
+            }),
+            700,
+        ))
+        .step(order(
+            &[10],
+            Command::Attack {
+                tile: TilePos::new(28, 5),
+            },
+        ))
+        .step(Step::wait(
+            condition("a stone lands", |read| {
+                let hurt = units_of(read, HUMANS, UnitKind::Worker)
+                    .iter()
+                    .any(|u| u.hp < u.kind.hp());
+                ConditionValue::new(hurt, "unhurt")
+            }),
+            3000,
+        ))
+        .expect(Expect::world(condition(
+            "twenty on the mark, ten beside",
+            |read| {
+                let mut hp: Vec<u16> = units_of(read, HUMANS, UnitKind::Worker)
+                    .iter()
+                    .map(|u| u.hp)
+                    .collect();
+                hp.sort_unstable();
+                ConditionValue::new(hp == vec![10, 20, 20], format!("{hp:?}"))
+            },
+        )))
+        .run::<TheGame>()
+        .assert();
+}
+
+/// On Normal the computer goes on to a stable and a workshop and fields riders
+/// and catapults.
+#[test]
+fn the_computer_fields_riders_and_catapults() {
+    // Seat 2 is nobody's: both real seats are the computer's, so neither falls early.
+    let both = Args {
+        seat: 2,
+        ..with_ai(ai::NORMAL)
+    };
+    Scenario::new("computer cavalry", start_as(both))
+        .step(Step::wait(
+            condition("a rider and a catapult", |read| {
+                let riders = units_of(read, HUMANS, UnitKind::Rider).len();
+                let siege = units_of(read, HUMANS, UnitKind::Catapult).len();
+                let ticks = read.resource::<Players>().ticks;
+                ConditionValue::new(
+                    riders >= 1 && siege >= 1,
+                    format!("{riders} riders, {siege} catapults at tick {ticks}"),
+                )
+            }),
+            16000,
+        ))
+        .run::<TheGame>()
+        .assert();
 }

@@ -52,6 +52,8 @@ pub enum Armed {
     Place {
         kind: BuildingKind,
     },
+    /// The build menu's second page.
+    More,
 }
 
 /// A press on the map that has not been released: a tap or, once it moves, a box.
@@ -94,6 +96,19 @@ pub struct Selection {
     pub units: Vec<Entity>,
 }
 
+/// The build menu's pages, as workers lay them.
+pub const PAGE_ONE: [BuildingKind; 4] = [
+    BuildingKind::Farm,
+    BuildingKind::Barracks,
+    BuildingKind::LumberMill,
+    BuildingKind::Blacksmith,
+];
+pub const PAGE_TWO: [BuildingKind; 3] = [
+    BuildingKind::Tower,
+    BuildingKind::Stable,
+    BuildingKind::Workshop,
+];
+
 /// What a button on the command bar does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonId {
@@ -103,6 +118,8 @@ pub enum ButtonId {
     Stop,
     Attack,
     Menu,
+    /// Opens the build menu's second page.
+    More,
     Place(BuildingKind),
     Cancel,
     Train(UnitKind),
@@ -154,9 +171,13 @@ impl Context {
                 *slot = Some(*id);
             }
         };
-        if armed == Armed::Menu || matches!(armed, Armed::Place { .. }) {
-            let laid = BuildingKind::LAID.map(Place);
-            fill(&mut slots, &laid);
+        let second = |k| PAGE_TWO.contains(&k);
+        if armed == Armed::More || matches!(armed, Armed::Place { kind } if second(kind)) {
+            fill(&mut slots, &PAGE_TWO.map(Place));
+            slots[SLOTS - 1] = Some(Cancel);
+        } else if armed == Armed::Menu || matches!(armed, Armed::Place { .. }) {
+            fill(&mut slots, &PAGE_ONE.map(Place));
+            slots[SLOTS - 2] = Some(More);
             slots[SLOTS - 1] = Some(Cancel);
         } else if self.workers {
             fill(&mut slots, &[Move, Harvest, Return, Menu, Stop, Attack]);
@@ -169,6 +190,8 @@ impl Context {
                     &mut slots,
                     &[Train(UnitKind::Melee), Train(UnitKind::Ranged)],
                 ),
+                Some(BuildingKind::Stable) => fill(&mut slots, &[Train(UnitKind::Rider)]),
+                Some(BuildingKind::Workshop) => fill(&mut slots, &[Train(UnitKind::Catapult)]),
                 Some(BuildingKind::Blacksmith) => fill(
                     &mut slots,
                     &[Research(Upgrade::Weapons), Research(Upgrade::Armor)],
@@ -289,6 +312,7 @@ fn press(c: &mut Control, id: ButtonId, commands: &mut Vec<Command>) {
         ButtonId::Harvest => c.armed = Armed::Harvest,
         ButtonId::Attack => c.armed = Armed::Attack,
         ButtonId::Menu => c.armed = Armed::Menu,
+        ButtonId::More => c.armed = Armed::More,
         ButtonId::Place(kind) => c.armed = Armed::Place { kind },
         ButtonId::Cancel => c.armed = Armed::None,
         ButtonId::Return => commands.push(Command::ReturnCargo),
@@ -440,7 +464,7 @@ fn tap(
                 tile: sim::origin_at(kind, tile),
             })
         }
-        Armed::None | Armed::Menu => {}
+        Armed::None | Armed::Menu | Armed::More => {}
     }
     let own_unit = sim::unit_at(world, player, drag.to).is_some();
     let commands_units = selected.iter().any(|&e| world.get::<Unit>(e).is_some());

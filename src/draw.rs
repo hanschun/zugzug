@@ -349,6 +349,8 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 BuildingKind::LumberMill => Shape::ring(0.22, 0.06, STEEL),
                 BuildingKind::Blacksmith => boxed(0.12, 0.25, 0.03, [70, 64, 60, 255]),
                 BuildingKind::Tower => Shape::ring(half * 0.55, 0.09, shade(trim, 40)),
+                BuildingKind::Stable => Shape::arc(0.24, 0.08, 3.6, 5.8, STEEL),
+                BuildingKind::Workshop => Shape::ring(0.2, 0.09, WOOD),
             };
             let (ax, ay) = match building.kind {
                 BuildingKind::Hall => (x + half * 0.6, y + half * 0.3),
@@ -513,11 +515,49 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
             x,
             y - 0.28 - bob,
         );
+        // A rider sits on a mount; a catapult is a wheeled frame with no crew drawn.
+        let siege = unit.kind == UnitKind::Catapult;
+        let lift = if unit.kind == UnitKind::Rider {
+            0.14
+        } else {
+            0.0
+        };
+        if lift > 0.0 {
+            let mount =
+                Shape::capsule(Vec2::new(0.42, 0.0), 0.13, shade(edge, 40)).outline(0.04, edge);
+            big(out, 11, mount.layer(L_UNIT - 1), x - 0.21, y - 0.14);
+            let snout = Shape::circle(0.09, shade(edge, 40)).outline(0.03, edge);
+            big(out, 12, snout.layer(L_UNIT - 1), x + face * 0.3, y - 0.04);
+        }
         let body = match unit.kind {
             UnitKind::Melee => Shape::rounded_box(Vec2::new(0.24, 0.22), 0.08, fill),
+            UnitKind::Catapult => Shape::rounded_box(Vec2::new(0.32, 0.14), 0.04, WOOD),
+            UnitKind::Rider => Shape::circle(0.18, fill),
             _ => Shape::circle(0.22, fill),
         };
-        big(out, 1, body.outline(0.05, edge).layer(L_UNIT), x, y - 0.04);
+        big(
+            out,
+            1,
+            body.outline(0.05, edge).layer(L_UNIT),
+            x,
+            y - 0.04 + lift,
+        );
+        if siege {
+            for (k, dx) in [(13, -0.2), (14, 0.2)] {
+                let wheel = Shape::circle(0.1, [60, 40, 24, 255]).outline(0.035, edge);
+                big(out, k, wheel.layer(L_UNIT + 1), x + dx, y - 0.18);
+            }
+            let bowl = if unit.cooldown > 150 { 0.18 } else { -0.18 };
+            big(
+                out,
+                15,
+                Shape::circle(0.08, fill)
+                    .outline(0.03, edge)
+                    .layer(L_UNIT + 2),
+                x + face * bowl,
+                y + 0.3,
+            );
+        }
         let flash = out
             .resource::<Effects>(read)
             .hits
@@ -536,24 +576,24 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 y + 0.04,
             );
         }
+        let y = y + lift;
         let skin = match faction {
             Faction::Ember => [140, 176, 96, 255],
             Faction::Tide => [236, 204, 166, 255],
         };
-        big(
-            out,
-            2,
-            Shape::circle(0.12, skin)
+        if !siege {
+            let head = Shape::circle(0.12, skin)
                 .outline(0.03, edge)
-                .layer(L_UNIT + 1),
-            x,
-            y + 0.2,
-        );
+                .layer(L_UNIT + 1);
+            big(out, 2, head, x, y + 0.2);
+        }
         let cap = match faction {
             Faction::Ember => Shape::rounded_box(Vec2::new(0.13, 0.03), 0.03, INK),
             Faction::Tide => Shape::arc(0.12, 0.06, 0.2, 2.94, STEEL),
         };
-        big(out, 3, cap.layer(L_UNIT + 2), x, y + 0.24);
+        if !siege {
+            big(out, 3, cap.layer(L_UNIT + 2), x, y + 0.24);
+        }
         let (tool, tx, ty) = match unit.kind {
             UnitKind::Worker => (
                 Shape::line(Vec2::new(face * 0.12, 0.26), 0.05, WOOD),
@@ -565,6 +605,23 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
                 x + face * 0.22,
                 y - 0.14,
             ),
+            UnitKind::Rider => (
+                Shape::line(Vec2::new(face * 0.5, 0.12), 0.05, STEEL),
+                x + face * 0.1,
+                y - 0.02,
+            ),
+            UnitKind::Catapult => {
+                let up = if unit.cooldown > 150 { 0.0 } else { 0.4 };
+                (
+                    Shape::line(
+                        Vec2::new(face * (0.4 - up * 0.5), 0.1 + up * 0.5),
+                        0.06,
+                        WOOD,
+                    ),
+                    x - face * 0.2,
+                    y - 0.05,
+                )
+            }
             UnitKind::Ranged => {
                 let (a, b) = if face > 0.0 {
                     (-1.2, 1.2)
@@ -599,10 +656,18 @@ pub fn present(read: &Read, present: &mut Present, _: &Settings) {
         if unit.shot > 0 {
             let (tx, ty) = world(unit.aim);
             let done = 1.0 - f32::from(unit.shot) / f32::from(SHOT_TICKS);
-            let shot = if unit.kind == UnitKind::Ranged {
-                let lift = 1.6 * done * (1.0 - done);
+            let shot = if matches!(unit.kind, UnitKind::Ranged | UnitKind::Catapult) {
+                let (r, height) = if siege { (0.14, 4.0) } else { (0.07, 1.6) };
+                let lift = height * done * (1.0 - done);
                 (
-                    Shape::circle(0.07, [255, 236, 160, 255]),
+                    Shape::circle(
+                        r,
+                        if siege {
+                            [90, 84, 76, 255]
+                        } else {
+                            [255, 236, 160, 255]
+                        },
+                    ),
                     x + (tx - x) * done,
                     y + (ty - y) * done + lift,
                 )
@@ -1138,6 +1203,7 @@ fn label(id: ButtonId, faction: Faction, narrow: bool) -> &'static str {
         (ButtonId::Attack, true) => "ATK",
         (ButtonId::Attack, false) => "ATTACK",
         (ButtonId::Menu, _) => "BUILD",
+        (ButtonId::More, _) => "MORE",
         (ButtonId::Cancel, true) => "BACK",
         (ButtonId::Cancel, false) => "CANCEL",
         (ButtonId::Place(kind), narrow) => building_name(kind, narrow),
@@ -1155,6 +1221,9 @@ fn building_name(kind: BuildingKind, narrow: bool) -> &'static str {
         (BuildingKind::LumberMill, _) => "MILL",
         (BuildingKind::Blacksmith, _) => "SMITH",
         (BuildingKind::Tower, _) => "TOWER",
+        (BuildingKind::Stable, _) => "STABLE",
+        (BuildingKind::Workshop, true) => "WORKS",
+        (BuildingKind::Workshop, false) => "WORKSHOP",
     }
 }
 
@@ -1173,5 +1242,9 @@ fn unit_name(unit: UnitKind, faction: Faction) -> &'static str {
         (UnitKind::Melee, Faction::Tide) => "WARDEN",
         (UnitKind::Ranged, Faction::Ember) => "SPEAR",
         (UnitKind::Ranged, Faction::Tide) => "ARCHER",
+        (UnitKind::Rider, Faction::Ember) => "RAIDER",
+        (UnitKind::Rider, Faction::Tide) => "LANCER",
+        (UnitKind::Catapult, Faction::Ember) => "HURLER",
+        (UnitKind::Catapult, Faction::Tide) => "MANGONEL",
     }
 }

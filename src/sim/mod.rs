@@ -789,6 +789,17 @@ fn tower(world: &World, entity: Entity, b: Building) {
     }
 }
 
+/// A catapult stone also strikes every other enemy unit within a tile of its
+/// target, in entity order.
+fn splash(world: &World, owner: PlayerId, m: Mark, damage: u16) {
+    for (e, u) in units(world) {
+        let (dx, dy) = m.rect.gap(u.tile());
+        if e != m.entity && u.owner != owner && u.hp > 0 && dx.max(dy) <= 1 {
+            strike(world, e, damage);
+        }
+    }
+}
+
 /// A fighter's blow with its seat's weapons, before the target's armour.
 fn blow(world: &World, unit: &Unit) -> u16 {
     let base = unit.kind.stats().damage;
@@ -900,7 +911,11 @@ fn step_unit(world: &mut World, grid: &Grid, drops: &[Building], occupied: &[u8]
                 return;
             }
             if unit.cooldown == 0 {
-                strike(world, m.entity, blow(world, unit));
+                let damage = blow(world, unit);
+                strike(world, m.entity, damage);
+                if unit.kind == UnitKind::Catapult {
+                    splash(world, unit.owner, m, damage / SPLASH_DIVISOR);
+                }
                 unit.cooldown = stats.cooldown;
                 unit.aim = m.at;
                 unit.shot = SHOT_TICKS;

@@ -17,6 +17,7 @@ pub const AI_EVERY: u32 = 30;
 /// What a difficulty aims for: workers kept, fighters a wave, the earliest
 /// tick a wave leaves, and whether it researches.
 struct Plan {
+    build: &'static [BuildingKind],
     workers: usize,
     wave: usize,
     first_wave: u32,
@@ -26,12 +27,14 @@ struct Plan {
 fn plan(level: u8) -> Plan {
     match level {
         EASY => Plan {
+            build: &BUILD_ORDER[..4],
             workers: 5,
             wave: 4,
             first_wave: 4 * 60 * 60,
             research: false,
         },
         _ => Plan {
+            build: &BUILD_ORDER,
             workers: 7,
             wave: 6,
             first_wave: 3 * 60 * 60,
@@ -40,13 +43,17 @@ fn plan(level: u8) -> Plan {
     }
 }
 
-/// What the computer builds once it has food, in order.
-const BUILD_ORDER: [BuildingKind; 4] = [
+/// What the computer builds once it has food, in order; Easy stops at the tower.
+const BUILD_ORDER: [BuildingKind; 6] = [
     BuildingKind::Barracks,
     BuildingKind::LumberMill,
     BuildingKind::Blacksmith,
     BuildingKind::Tower,
+    BuildingKind::Stable,
+    BuildingKind::Workshop,
 ];
+/// Catapults the computer keeps at most.
+const SIEGE: usize = 2;
 
 /// Takes the cost from the budget if it covers it all.
 fn take(budget: &mut (u32, u32), cost: (u32, u32)) -> bool {
@@ -97,8 +104,9 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
     let want = if cap.saturating_sub(used) <= 1 {
         Some(BuildingKind::Farm)
     } else {
-        BUILD_ORDER
-            .into_iter()
+        plan.build
+            .iter()
+            .copied()
             .find(|&k| !ours().any(|(_, b)| b.kind == k))
     };
     let mut saving = false;
@@ -158,9 +166,47 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
             _ => false,
         })
         .count();
-    let mut lumber_left = count.div_ceil(3).saturating_sub(on_lumber);
+    // A third of the workers cut lumber, none while lumber stands over twice the
+    // gold (plus a little): gold is what trains and builds most of what it wants.
+    // When saving for a building, the short resource decides: lumber short with gold
+    // in hand sends two thirds to the trees.
+    let short = want.filter(|_| saving).map(BuildingKind::cost);
+    let share = if short.is_some_and(|c| seat.lumber < c.1 && seat.gold >= c.0) {
+        (count * 2).div_ceil(3)
+    } else if seat.lumber > 2 * seat.gold + 300 {
+        0
+    } else {
+        count.div_ceil(3)
+    };
+    let mut lumber_left = share.saturating_sub(on_lumber);
     let (mut to_gold, mut to_lumber, mut to_bank) = (Vec::new(), Vec::new(), Vec::new());
+    // Too many on lumber: the surplus that carry nothing walk to the gold.
+    let mut surplus = on_lumber.saturating_sub(share);
     for &(e, u) in workers() {
+        let cutting = matches!(u.task, Task::Harvest { .. }) && u.cargo == Cargo::Empty;
+        // Too few on lumber: miners that carry nothing walk to the trees.
+        let mining = cutting
+            && matches!(u.task, Task::Harvest { target } if terrain
+                .get(target)
+                .is_some_and(|t| t.kind == TileKind::GoldMine));
+        if lumber_left > 0 && mining && Some(e) != builder {
+            lumber_left -= 1;
+            to_lumber.push(e);
+            continue;
+        }
+        if surplus > 0 && cutting && Some(e) != builder {
+            let on_trees = match u.task {
+                Task::Harvest { target } => terrain
+                    .get(target)
+                    .is_some_and(|t| matches!(t.kind, TileKind::Forest | TileKind::Grass)),
+                _ => false,
+            };
+            if on_trees {
+                surplus -= 1;
+                to_gold.push(e);
+                continue;
+            }
+        }
         if u.task != Task::Idle || Some(e) == builder {
             continue;
         }
@@ -186,17 +232,40 @@ pub fn think(world: &World, player: PlayerId) -> Vec<Order> {
         }
     }
 
-    // The army: barracks train while nothing is being saved for.
+    // The army: barracks, stables and workshops train while nothing is being saved for.
     let mill = has_built(&all_buildings, player, BuildingKind::LumberMill);
-    for &(e, b) in ours() {
+    let mut siege = all_units
+        .iter()
+        .filter(|(_, u)| u.owner == player && u.kind == UnitKind::Catapult)
+        .count()
+        + ours()
+            .filter(|(_, b)| b.training.and_then(|t| t.unit()) == Some(UnitKind::Catapult))
+            .count();
+    // Newest kinds first, so the gold reaches riders and catapults once they come.
+    let army = [
+        BuildingKind::Workshop,
+        BuildingKind::Stable,
+        BuildingKind::Barracks,
+    ];
+    for &(e, b) in army
+        .iter()
+        .flat_map(|&k| ours().filter(move |(_, b)| b.kind == k))
+    {
         let idle = b.built() && b.training.is_none();
-        if b.kind != BuildingKind::Barracks || !idle || saving || used >= cap {
+        if !idle || saving || used >= cap {
             continue;
         }
-        let unit = if mill && world.roll(e, "zz.ai.unit") % 5 < 2 {
-            UnitKind::Ranged
-        } else {
-            UnitKind::Melee
+        let unit = match b.kind {
+            BuildingKind::Barracks if mill && world.roll(e, "zz.ai.unit") % 5 < 2 => {
+                UnitKind::Ranged
+            }
+            BuildingKind::Barracks => UnitKind::Melee,
+            BuildingKind::Stable => UnitKind::Rider,
+            BuildingKind::Workshop if siege < SIEGE => {
+                siege += 1;
+                UnitKind::Catapult
+            }
+            _ => continue,
         };
         if take(&mut budget, unit.stats().cost) {
             used += 1;
@@ -287,8 +356,8 @@ fn spot(
     let size = kind.size();
     let centre = TilePos::containing(hall.centre());
     let mut best: Option<(i32, TilePos)> = None;
-    for dy in -9..=9_i16 {
-        for dx in -9..=9_i16 {
+    for dy in -13..=13_i16 {
+        for dx in -13..=13_i16 {
             let d = i32::from(dx) * i32::from(dx) + i32::from(dy) * i32::from(dy);
             if best.is_some_and(|(b, _)| b <= d) {
                 continue;
